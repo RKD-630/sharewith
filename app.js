@@ -539,10 +539,105 @@ function updateMetricsUI() {
     }
 }
 
-// Initialize Peer
-function initPeer() {
-    // Generate a shorter, readable ID (optional, PeerJS generates longer ones by default)
-    const customId = Math.random().toString(36).substr(2, 6).toUpperCase();
+const CONNECTION_ID_KEY = 'sharewith-connection-id';
+const CONNECTION_ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+let peerRetryTimer = null;
+let unavailableIdRetries = 0;
+
+function generateConnectionId() {
+    let out = '';
+    for (let i = 0; i < 6; i++) {
+        out += CONNECTION_ID_ALPHABET.charAt(Math.floor(Math.random() * CONNECTION_ID_ALPHABET.length));
+    }
+    return out;
+}
+
+function isValidConnectionId(id) {
+    return typeof id === 'string' && /^[A-Z0-9]{6}$/.test(id);
+}
+
+function saveTabConnectionId(id) {
+    try {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(CONNECTION_ID_KEY, id);
+    } catch (e) {}
+}
+
+function savePersistentConnectionId(id) {
+    saveTabConnectionId(id);
+    try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem(CONNECTION_ID_KEY, id);
+    } catch (e) {}
+}
+
+function getStableConnectionId(forceNew = false) {
+    if (forceNew) {
+        const fresh = generateConnectionId();
+        savePersistentConnectionId(fresh);
+        return fresh;
+    }
+
+    if (isValidConnectionId(myPeerId)) {
+        saveTabConnectionId(myPeerId);
+        return myPeerId;
+    }
+
+    try {
+        if (typeof sessionStorage !== 'undefined') {
+            const tabId = sessionStorage.getItem(CONNECTION_ID_KEY);
+            if (isValidConnectionId(tabId)) return tabId;
+        }
+    } catch (e) {}
+
+    try {
+        if (typeof localStorage !== 'undefined') {
+            const storedId = localStorage.getItem(CONNECTION_ID_KEY);
+            if (isValidConnectionId(storedId)) {
+                saveTabConnectionId(storedId);
+                return storedId;
+            }
+        }
+    } catch (e) {}
+
+    const created = generateConnectionId();
+    savePersistentConnectionId(created);
+    return created;
+}
+
+function schedulePeerRetry(delayMs, preferReconnect = true) {
+    if (peerRetryTimer) {
+        clearTimeout(peerRetryTimer);
+        peerRetryTimer = null;
+    }
+    peerRetryTimer = setTimeout(() => {
+        peerRetryTimer = null;
+        if (preferReconnect && peer && !peer.destroyed && peer.disconnected) {
+            try {
+                peer.reconnect();
+                return;
+            } catch (e) {}
+        }
+        if (peer && !peer.destroyed) {
+            try { peer.destroy(); } catch (e) {}
+        }
+        initPeer(false);
+    }, delayMs);
+}
+
+// Initialize Peer (reuses persistent Connection ID; never auto-changes on reloads/retries)
+function initPeer(forceNewId = false) {
+    if (peerRetryTimer) {
+        clearTimeout(peerRetryTimer);
+        peerRetryTimer = null;
+    }
+    if (forceNewId) {
+        unavailableIdRetries = 0;
+    }
+
+    const customId = getStableConnectionId(forceNewId);
+    myPeerId = customId;
+    if (myIdEl) myIdEl.textContent = customId;
+    updateQR();
+
     const profile = getActiveProfile();
     
     peer = new Peer(customId, {
@@ -554,12 +649,21 @@ function initPeer() {
     });
 
     peer.on('open', (id) => {
+        unavailableIdRetries = 0;
         myPeerId = id;
-        myIdEl.textContent = id;
+        saveTabConnectionId(id);
+        if (myIdEl) myIdEl.textContent = id;
         statusDot.className = 'status-dot online';
         statusText.textContent = '';
         if (refreshBtn) refreshBtn.classList.remove('spinning');
         updateQR();
+    });
+
+    peer.on('disconnected', () => {
+        if (!peer || peer.destroyed) return;
+        statusDot.className = 'status-dot offline';
+        statusText.textContent = 'Reconnecting...';
+        schedulePeerRetry(2000, true);
     });
 
     peer.on('error', (err) => {
@@ -572,17 +676,29 @@ function initPeer() {
             return;
         }
         if (err.type === 'unavailable-id') {
-            setTimeout(initPeer, 500);
+            unavailableIdRetries++;
+            if (peer && !peer.destroyed) {
+                try { peer.destroy(); } catch (e) {}
+            }
+            if (unavailableIdRetries <= 3) {
+                statusDot.className = 'status-dot offline';
+                statusText.textContent = 'Reclaiming ID...';
+                schedulePeerRetry(1500, false);
+                return;
+            }
+            // Active collision (e.g. another browser tab holds this ID): keep primary ID in localStorage,
+            // assign a separate tab-scoped ID in sessionStorage only.
+            unavailableIdRetries = 0;
+            const tabFallbackId = generateConnectionId();
+            myPeerId = tabFallbackId;
+            saveTabConnectionId(tabFallbackId);
+            showToast('Connection ID active in another tab — using a separate ID for this tab.');
+            schedulePeerRetry(300, false);
             return;
         }
         statusDot.className = 'status-dot offline';
         statusText.textContent = 'Offline (Retry in 5s)';
-        setTimeout(() => {
-            if (peer && !peer.destroyed) {
-                try { peer.destroy(); } catch (e) {}
-            }
-            initPeer();
-        }, 5000);
+        schedulePeerRetry(5000, true);
     });
 
     // Handle Incoming Connection (route fast binary lanes separately from primary control channel)
@@ -595,12 +711,16 @@ function initPeer() {
     });
 }
 
-// Refresh P2P Connection & ID
-function refreshConnection() {
+// Refresh P2P Connection (only generates a new ID when explicitly requested)
+function refreshConnection(regenerateId = true) {
+    if (peerRetryTimer) {
+        clearTimeout(peerRetryTimer);
+        peerRetryTimer = null;
+    }
     if (refreshBtn) refreshBtn.classList.add('spinning');
     statusDot.className = 'status-dot offline';
-    statusText.textContent = 'Refreshing ID & server...';
-    showToast('Refreshing Connection & ID...');
+    statusText.textContent = regenerateId ? 'Refreshing ID & server...' : 'Reconnecting server...';
+    showToast(regenerateId ? 'Refreshing Connection & ID...' : 'Reconnecting...');
 
     closeFastLanes();
 
@@ -615,7 +735,7 @@ function refreshConnection() {
     }
 
     setTimeout(() => {
-        initPeer();
+        initPeer(Boolean(regenerateId));
         setTimeout(() => {
             if (refreshBtn) refreshBtn.classList.remove('spinning');
         }, 1200);
@@ -625,7 +745,7 @@ function refreshConnection() {
 if (refreshBtn) {
     refreshBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        refreshConnection();
+        refreshConnection(true);
     });
 }
 
@@ -3223,6 +3343,8 @@ if (typeof window !== 'undefined') {
         showSuccess,
         initPeer,
         refreshConnection,
+        getStableConnectionId,
+        CONNECTION_ID_KEY,
         cleanupStaleOpfsFiles,
         CHUNK_SIZE,
         BUFFER_HIGH_WATER,
@@ -3265,6 +3387,11 @@ if (typeof window !== 'undefined') {
 if (typeof window !== 'undefined' && !window.__DISABLE_AUTO_INIT_PEER__) {
     cleanupStaleOpfsFiles();
     initPeer();
+    window.addEventListener('beforeunload', () => {
+        if (peer && !peer.destroyed) {
+            try { peer.destroy(); } catch (e) {}
+        }
+    });
 }
 
 
