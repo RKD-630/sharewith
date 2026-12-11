@@ -33,6 +33,8 @@ const transferTitle = document.getElementById('transferTitle');
 const transferModeBadge = document.getElementById('transferModeBadge');
 const transferBadgeText = document.getElementById('transferBadgeText');
 const transferChannelBadge = document.getElementById('transferChannelBadge');
+const wakeLockBadge = document.getElementById('wakeLockBadge');
+const queueWakeBadge = document.getElementById('queueWakeBadge');
 const radarStatusText = document.getElementById('radarStatusText');
 const fileTypeIcon = document.getElementById('fileTypeIcon');
 const fileNameText = document.getElementById('fileNameText');
@@ -1191,6 +1193,7 @@ function completeBatchSuccessUI(lastUniqueName, lastWasRenamed, anyMismatch) {
 
     metrics.active = false;
     updateMetricsUI();
+    releaseScreenWakeLock();
 
     if (currentConn && currentConn.open) {
         try { currentConn.send({ type: 'batch-complete' }); } catch (e) {}
@@ -1485,6 +1488,7 @@ function handleConnection(conn) {
         } else if (data.type === 'stream-start') {
             // Streaming start for incoming file
             isTransferAborted = false;
+            acquireScreenWakeLock('transfer');
             const fileIdx = data.index || 0;
             const pipeline = createReceivePipeline(data);
             activePipelines.set(fileIdx, pipeline);
@@ -1633,6 +1637,7 @@ function handleConnection(conn) {
             updateProgress(progress);
 
             if (data.index === (incomingFiles.length || 1) - 1) {
+                releaseScreenWakeLock();
                 showSuccess(
                     wasRenamed 
                         ? `Saved as "${uniqueName}" (numbered sequentially)` 
@@ -1659,6 +1664,7 @@ function handleConnection(conn) {
 
         } else if (data.type === 'decline') {
             closeFastLanes();
+            releaseScreenWakeLock();
             showToast("Transfer declined by receiver.", "error");
             transferZone.classList.add('hidden');
             if (radarContainer) radarContainer.classList.add('hidden');
@@ -1669,6 +1675,7 @@ function handleConnection(conn) {
             wakeSendWaiters();
             closeFastLanes();
             abortActivePipelines();
+            releaseScreenWakeLock();
             transferZone.classList.add('hidden');
             if (radarContainer) radarContainer.classList.add('hidden');
             updateChannelBadgeUI('');
@@ -1683,6 +1690,7 @@ function handleConnection(conn) {
             wakeSendWaiters();
             closeFastLanes();
             abortActivePipelines();
+            releaseScreenWakeLock();
             transferZone.classList.add('hidden');
             updateChannelBadgeUI('');
             showToast("Connection lost during transfer.", "error");
@@ -1737,6 +1745,9 @@ function stopScanner() {
         scanVideo.srcObject.getTracks().forEach(track => track.stop());
     }
     scanModal.classList.add('hidden');
+    if (!metrics.active && currentFiles.length === 0) {
+        releaseScreenWakeLock();
+    }
 }
 
 function tick() {
@@ -1886,6 +1897,7 @@ function renderSelectedFilesPanel() {
             e.stopPropagation();
             currentFiles.splice(idx, 1);
             if (currentFiles.length === 0) {
+                releaseScreenWakeLock();
                 renderSelectedFilesPanel();
             } else {
                 updateSelectedSummaryUI();
@@ -2242,6 +2254,7 @@ if (clearFilesBtn) {
     clearFilesBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         currentFiles = [];
+        releaseScreenWakeLock();
         renderSelectedFilesPanel();
         showToast('Selection cleared.');
     });
@@ -2251,6 +2264,7 @@ if (sendReadyBtn) {
     sendReadyBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (currentFiles.length === 0) return;
+        acquireScreenWakeLock('transfer');
         const targetId = targetIdInput.value.trim().toUpperCase();
         if (currentConn && currentConn.open) {
             sendMetadataBatch(currentConn);
@@ -2310,6 +2324,8 @@ function prepareToSendBatch(files, options = {}) {
         lucide.createIcons();
     }
     
+    // Keep mobile screen awake while preparing/waiting for peer to download
+    acquireScreenWakeLock('queued');
     updateSelectedSummaryUI();
 
     if (options.skipAutoSend) {
@@ -2331,6 +2347,7 @@ function initiateSend(targetId) {
     if (!peer) return;
     isTransferAborted = false;
     closeFastLanes();
+    acquireScreenWakeLock('transfer');
     
     transferZone.classList.remove('hidden');
     radarContainer.classList.remove('hidden');
@@ -2366,6 +2383,7 @@ function initiateReceive(targetId) {
     if (!peer) return;
     isTransferAborted = false;
     closeFastLanes();
+    acquireScreenWakeLock('transfer');
 
     transferZone.classList.remove('hidden');
     radarContainer.classList.remove('hidden');
@@ -2394,6 +2412,7 @@ function initiateReceive(targetId) {
         showToast("Connection to Host Failed", "error");
         transferZone.classList.add('hidden');
         radarContainer.classList.add('hidden');
+        releaseScreenWakeLock();
     });
 }
 
@@ -2539,6 +2558,7 @@ async function waitForFileVerified(fileIndex, maxWaitMs = 30000) {
 
 async function sendFileDataBatch() {
     isTransferAborted = false;
+    acquireScreenWakeLock('transfer');
     senderFlowState.ackedBytesByFile.clear();
     senderFlowState.verifiedFiles.clear();
     senderFlowState.batchComplete = false;
@@ -2712,6 +2732,7 @@ async function sendFileDataBatch() {
             });
 
         closeFastLanes();
+        releaseScreenWakeLock();
 
         setTimeout(() => {
             showSuccess(
@@ -2727,6 +2748,7 @@ async function sendFileDataBatch() {
         }, 350);
     } else {
         closeFastLanes();
+        releaseScreenWakeLock();
         updateChannelBadgeUI('');
     }
 }
@@ -2738,6 +2760,7 @@ function updateProgress(val) {
 
 // Receiver actions
 function startReceivingAcceptedBatch() {
+    acquireScreenWakeLock('transfer');
     incomingModal.classList.add('hidden');
     transferZone.classList.remove('hidden');
     radarContainer.classList.add('hidden');
@@ -2813,6 +2836,7 @@ if (acceptDirectBtn) {
 declineBtn.addEventListener('click', () => {
     incomingModal.classList.add('hidden');
     preopenedDirectSave = null;
+    releaseScreenWakeLock();
     if (currentConn && currentConn.open) {
         currentConn.send({ type: 'decline' });
     }
@@ -3044,6 +3068,7 @@ cancelTransferBtn.addEventListener('click', () => {
     wakeSendWaiters();
     closeFastLanes();
     abortActivePipelines();
+    releaseScreenWakeLock();
     if (currentConn && currentConn.open) {
         try {
             currentConn.send({ type: 'cancel' });
@@ -3056,6 +3081,139 @@ cancelTransferBtn.addEventListener('click', () => {
     scanning = false;
     showToast("Transfer Aborted", "error");
 });
+
+// --- Mobile Screen Wake Lock Manager (keeps screen awake while sharing/downloading) ---
+let wakeLockSentinel = null;
+let wakeLockDesired = false;
+let wakeLockReason = ''; // 'queued' | 'transfer'
+let fallbackWakeVideo = null;
+let fallbackWakeStream = null;
+
+function updateWakeLockUI(isActive) {
+    if (wakeLockBadge) {
+        if (isActive && wakeLockReason === 'transfer') {
+            wakeLockBadge.classList.remove('hidden');
+        } else {
+            wakeLockBadge.classList.add('hidden');
+        }
+    }
+    if (queueWakeBadge) {
+        if (isActive && wakeLockReason === 'queued' && currentFiles && currentFiles.length > 0) {
+            queueWakeBadge.classList.remove('hidden');
+        } else {
+            queueWakeBadge.classList.add('hidden');
+        }
+    }
+}
+
+function startFallbackWakeVideo() {
+    if (fallbackWakeVideo || typeof document === 'undefined') return false;
+    try {
+        const c = document.createElement('canvas');
+        c.width = 2;
+        c.height = 2;
+        if (typeof c.captureStream !== 'function') return false;
+        const stream = c.captureStream(1);
+        const video = document.createElement('video');
+        video.setAttribute('playsinline', '');
+        video.setAttribute('aria-hidden', 'true');
+        video.muted = true;
+        video.loop = true;
+        video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;top:0;left:0;';
+        video.srcObject = stream;
+        if (document.body) document.body.appendChild(video);
+        const playRes = typeof video.play === 'function' ? video.play() : null;
+        if (playRes && typeof playRes.catch === 'function') {
+            playRes.catch(() => {});
+        }
+        fallbackWakeStream = stream;
+        fallbackWakeVideo = video;
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function stopFallbackWakeVideo() {
+    if (fallbackWakeStream) {
+        try {
+            fallbackWakeStream.getTracks().forEach(t => t.stop());
+        } catch (e) {}
+        fallbackWakeStream = null;
+    }
+    if (fallbackWakeVideo) {
+        try {
+            if (typeof fallbackWakeVideo.pause === 'function') fallbackWakeVideo.pause();
+            fallbackWakeVideo.srcObject = null;
+            if (fallbackWakeVideo.parentNode) fallbackWakeVideo.parentNode.removeChild(fallbackWakeVideo);
+        } catch (e) {}
+        fallbackWakeVideo = null;
+    }
+}
+
+async function acquireScreenWakeLock(reason = 'transfer') {
+    wakeLockDesired = true;
+    wakeLockReason = reason;
+    updateWakeLockUI(true);
+
+    if (typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+        if (wakeLockSentinel && !wakeLockSentinel.released) {
+            return true;
+        }
+        try {
+            const sentinel = await navigator.wakeLock.request('screen');
+            // Guard against race if transfer already finished/cancelled while awaiting Wake Lock
+            if (!wakeLockDesired) {
+                try { await sentinel.release(); } catch (e) {}
+                updateWakeLockUI(false);
+                return false;
+            }
+            wakeLockSentinel = sentinel;
+            if (typeof sentinel.addEventListener === 'function') {
+                sentinel.addEventListener('release', () => {
+                    if (wakeLockSentinel === sentinel) {
+                        wakeLockSentinel = null;
+                    }
+                    updateWakeLockUI(wakeLockDesired && Boolean(wakeLockSentinel || fallbackWakeVideo));
+                });
+            }
+            stopFallbackWakeVideo();
+            updateWakeLockUI(true);
+            return true;
+        } catch (err) {
+            // Fall through to silent video fallback when native Wake Lock is rejected or restricted
+            const fallbackOk = startFallbackWakeVideo();
+            updateWakeLockUI(fallbackOk);
+            return fallbackOk;
+        }
+    }
+
+    const fallbackOk = startFallbackWakeVideo();
+    updateWakeLockUI(fallbackOk);
+    return fallbackOk;
+}
+
+async function releaseScreenWakeLock() {
+    wakeLockDesired = false;
+    wakeLockReason = '';
+    stopFallbackWakeVideo();
+    if (wakeLockSentinel) {
+        const s = wakeLockSentinel;
+        wakeLockSentinel = null;
+        try {
+            await s.release();
+        } catch (e) {}
+    }
+    updateWakeLockUI(false);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+        if (wakeLockDesired && document.visibilityState === 'visible') {
+            acquireScreenWakeLock(wakeLockReason || 'transfer');
+        }
+    });
+}
 
 function setActiveTransferMode(targetMethod) {
     activeTransferMode = TRANSFER_PROFILES[targetMethod] ? targetMethod : 'Smart Connect';
@@ -3345,6 +3503,13 @@ if (typeof window !== 'undefined') {
         refreshConnection,
         getStableConnectionId,
         CONNECTION_ID_KEY,
+        acquireScreenWakeLock,
+        releaseScreenWakeLock,
+        getWakeLockState: () => ({
+            desired: wakeLockDesired,
+            reason: wakeLockReason,
+            active: Boolean((wakeLockSentinel && !wakeLockSentinel.released) || fallbackWakeVideo)
+        }),
         cleanupStaleOpfsFiles,
         CHUNK_SIZE,
         BUFFER_HIGH_WATER,

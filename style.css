@@ -2079,3 +2079,23 @@ footer {
     border-color: rgba(16, 185, 129, 0.35);
     color: var(--accent);
 }
+
+.selected-badges-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+}
+
+.wake-lock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.25rem 0.65rem;
+    border-radius: 9999px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    color: #f59e0b;
+}
