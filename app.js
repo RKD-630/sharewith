@@ -16,15 +16,28 @@ const fileInput = document.getElementById('fileInput');
 
 const targetIdInput = document.getElementById('targetIdInput');
 const connectBtn = document.getElementById('connectBtn');
+const selectedFilesPanel = document.getElementById('selectedFilesPanel');
+const selectedFilesList = document.getElementById('selectedFilesList');
+const selectedFilesCount = document.getElementById('selectedFilesCount');
+const selectedTurboBadge = document.getElementById('selectedTurboBadge');
+const addMoreFilesBtn = document.getElementById('addMoreFilesBtn');
+const bundleZipBtn = document.getElementById('bundleZipBtn');
+const sendReadyBtn = document.getElementById('sendReadyBtn');
+const clearFilesBtn = document.getElementById('clearFilesBtn');
+const zipBuildProgress = document.getElementById('zipBuildProgress');
+const zipBuildStatus = document.getElementById('zipBuildStatus');
+const zipBuildFill = document.getElementById('zipBuildFill');
 
 const transferZone = document.getElementById('transferZone');
 const transferTitle = document.getElementById('transferTitle');
 const transferModeBadge = document.getElementById('transferModeBadge');
 const transferBadgeText = document.getElementById('transferBadgeText');
+const transferChannelBadge = document.getElementById('transferChannelBadge');
 const radarStatusText = document.getElementById('radarStatusText');
 const fileTypeIcon = document.getElementById('fileTypeIcon');
 const fileNameText = document.getElementById('fileNameText');
 const fileSizeText = document.getElementById('fileSizeText');
+const fileFormatBadge = document.getElementById('fileFormatBadge');
 const batchCountBadge = document.getElementById('batchCountBadge');
 const progressBarFill = document.getElementById('progressBarFill');
 const progressPercent = document.getElementById('progressPercent');
@@ -38,13 +51,18 @@ const transferredBytesText = document.getElementById('transferredBytesText');
 const transferEtaText = document.getElementById('transferEtaText');
 
 const incomingModal = document.getElementById('incomingModal');
+const incomingModalTitle = document.getElementById('incomingModalTitle');
 const incomingFileInfo = document.getElementById('incomingFileInfo');
+const incomingSubText = document.getElementById('incomingSubText');
+const incomingHeavyBanner = document.getElementById('incomingHeavyBanner');
 const incomingDocIcon = document.getElementById('incomingDocIcon');
 const acceptBtn = document.getElementById('acceptBtn');
+const acceptDirectBtn = document.getElementById('acceptDirectBtn');
 const declineBtn = document.getElementById('declineBtn');
 
 const successModal = document.getElementById('successModal');
 const successMsgText = document.getElementById('successMsgText');
+const integrityVerifiedBadge = document.getElementById('integrityVerifiedBadge');
 const savedFilesList = document.getElementById('savedFilesList');
 const transferSummaryBox = document.getElementById('transferSummaryBox');
 const sumTotalSize = document.getElementById('sumTotalSize');
@@ -81,11 +99,115 @@ let scanning = false;
 let canvasElement = document.createElement("canvas");
 let canvas = canvasElement.getContext("2d", { willReadFrequently: true });
 
-// Chunk Streaming & Performance Constants
-const CHUNK_SIZE = 64 * 1024; // 64 KB optimal WebRTC data channel chunk size
-const BUFFER_HIGH_WATER = 512 * 1024; // 512 KB backpressure ceiling
-const BUFFER_LOW_WATER = 128 * 1024;  // 128 KB resume drain threshold
+// Chunk Streaming, Multi-Lane & Zero-OOM Disk Storage Constants
+const CHUNK_SIZE = 240 * 1024; // 240 KB optimal WebRTC payload (fits safely inside 256 KB SCTP max-message-size)
+const FALLBACK_SAFE_CHUNK_SIZE = 60 * 1024; // 60 KB safe ceiling when peer only negotiates 64 KB SCTP messages
+const BUFFER_HIGH_WATER = 4 * 1024 * 1024; // 4 MB backpressure ceiling per channel
+const BUFFER_LOW_WATER = 1 * 1024 * 1024;  // 1 MB resume drain threshold per channel
+const DISK_STREAM_THRESHOLD = 32 * 1024 * 1024; // 32 MB threshold to auto-stream to OPFS disk
+const HEAVY_FILE_THRESHOLD = 50 * 1024 * 1024;  // 50 MB threshold for heavy-file/archive UX & Direct Save option
+const BLOB_COMPACT_THRESHOLD = 16 * 1024 * 1024; // 16 MB in-memory Blob consolidation threshold
+const DISK_WRITE_BATCH_BYTES = 4 * 1024 * 1024;  // 4 MB sequential write staging for disk throughput
+const FLOW_ACK_INTERVAL_BYTES = 4 * 1024 * 1024; // Acknowledge receiver disk flush every 4 MB
+const FRAME_MAGIC = 0x53574643; // 'SWFC' raw binary chunk frame magic
+const FRAME_HEADER_SIZE = 20;
+const OPFS_TEMP_PREFIX = 'sw-recv-';
+
+const ARCHIVE_EXTENSIONS = new Set(['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso', 'apk']);
+const ARCHIVE_MIME_MAP = {
+    zip: 'application/zip',
+    rar: 'application/vnd.rar',
+    '7z': 'application/x-7z-compressed',
+    tar: 'application/x-tar',
+    gz: 'application/gzip',
+    tgz: 'application/gzip',
+    bz2: 'application/x-bzip2',
+    xz: 'application/x-xz',
+    iso: 'application/x-iso9660-image',
+    apk: 'application/vnd.android.package-archive'
+};
+
+const TRANSFER_PROFILES = {
+    'Smart Connect': {
+        maxLanes: 3,
+        highWater: 4 * 1024 * 1024,
+        lowWater: 1 * 1024 * 1024,
+        readBlockSize: 4 * 1024 * 1024,
+        heavyReadBlockSize: 8 * 1024 * 1024,
+        maxChunkSize: 240 * 1024,
+        inFlightLimit: 24 * 1024 * 1024,
+        iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+        ],
+        iceCandidatePoolSize: 4
+    },
+    'Local Wi-Fi': {
+        maxLanes: 4,
+        highWater: 6 * 1024 * 1024,
+        lowWater: 1536 * 1024,
+        readBlockSize: 8 * 1024 * 1024,
+        heavyReadBlockSize: 8 * 1024 * 1024,
+        maxChunkSize: 240 * 1024,
+        inFlightLimit: 32 * 1024 * 1024,
+        iceServers: [],
+        iceCandidatePoolSize: 2
+    },
+    'Global Link': {
+        maxLanes: 2,
+        highWater: 2 * 1024 * 1024,
+        lowWater: 512 * 1024,
+        readBlockSize: 4 * 1024 * 1024,
+        heavyReadBlockSize: 4 * 1024 * 1024,
+        maxChunkSize: 192 * 1024,
+        inFlightLimit: 16 * 1024 * 1024,
+        iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' }
+        ],
+        iceCandidatePoolSize: 6
+    },
+    'Bluetooth': {
+        maxLanes: 1,
+        highWater: 512 * 1024,
+        lowWater: 128 * 1024,
+        readBlockSize: 1 * 1024 * 1024,
+        heavyReadBlockSize: 1 * 1024 * 1024,
+        maxChunkSize: 60 * 1024,
+        inFlightLimit: 4 * 1024 * 1024,
+        iceServers: [],
+        iceCandidatePoolSize: 1
+    }
+};
+
+let activeTransferMode = 'Smart Connect';
 let isTransferAborted = false;
+let transferSessionId = '';
+let incomingSessionId = '';
+let fastLanes = []; // Parallel raw binary DataConnections (serialization: 'none')
+let earlyChunkQueue = new Map(); // fileIndex -> [{ offset, payload, chunkIndex }]
+let activePipelines = new Map(); // fileIndex -> ReceiveFilePipeline
+let preopenedDirectSave = null; // { fileIndex, fileHandle, writable, name }
+let opfsCleanupTimers = [];
+
+let receiverCapabilities = {
+    swV2: false,
+    supportsRawLanes: false,
+    supportsWindowAck: false
+};
+
+let senderFlowState = {
+    ackedBytesByFile: new Map(),
+    verifiedFiles: new Map(),
+    batchComplete: false,
+    waiters: new Set()
+};
+
+function getActiveProfile() {
+    return TRANSFER_PROFILES[activeTransferMode] || TRANSFER_PROFILES['Smart Connect'];
+}
 
 // Receiver State for Chunk Reassembly
 let receiveState = {
@@ -106,18 +228,104 @@ let metrics = {
     currentFileSize: 0,
     lastCalcTime: 0,
     lastCalcBytes: 0,
+    lastUiUpdateTime: 0,
+    uiScheduled: false,
     speedSamples: [],
     currentSpeed: 0
 };
 
+// --- Streaming CRC32 & Archive Helpers ---
+const CRC32_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) {
+            c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        table[i] = c >>> 0;
+    }
+    return table;
+})();
+
+/** Incrementally update a running IEEE 802.3 CRC32 (init with 0xFFFFFFFF). */
+function crc32Update(crc, data) {
+    let c = crc >>> 0;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    for (let i = 0; i < bytes.length; i++) {
+        c = CRC32_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    }
+    return c >>> 0;
+}
+
+function crc32Finish(crc) {
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function crc32Compute(data) {
+    return crc32Finish(crc32Update(0xFFFFFFFF, data));
+}
+
+function getFileExtension(filename) {
+    if (!filename || typeof filename !== 'string') return '';
+    const dot = filename.lastIndexOf('.');
+    return dot > 0 ? filename.slice(dot + 1).toLowerCase() : '';
+}
+
+function isArchiveFile(filename) {
+    return ARCHIVE_EXTENSIONS.has(getFileExtension(filename));
+}
+
+function getArchiveLabel(filename) {
+    const ext = getFileExtension(filename);
+    if (!ARCHIVE_EXTENSIONS.has(ext)) return '';
+    return ext.toUpperCase();
+}
+
+function resolveFileMimeType(file) {
+    if (!file) return 'application/octet-stream';
+    if (file.type && file.type.trim()) return file.type;
+    const ext = getFileExtension(file.name);
+    return ARCHIVE_MIME_MAP[ext] || 'application/octet-stream';
+}
+
+/** Encode a raw binary transfer frame with a 20-byte header for multi-lane streaming. */
+function encodeBinaryChunkFrame(fileIndex, chunkIndex, offset, payloadView) {
+    const payload = payloadView instanceof Uint8Array ? payloadView : new Uint8Array(payloadView);
+    const frame = new Uint8Array(FRAME_HEADER_SIZE + payload.byteLength);
+    const view = new DataView(frame.buffer);
+    view.setUint32(0, FRAME_MAGIC, false);
+    view.setUint16(4, fileIndex & 0xFFFF, false);
+    view.setUint16(6, 0, false);
+    view.setUint32(8, chunkIndex >>> 0, false);
+    view.setUint32(12, Math.floor(offset / 0x100000000) >>> 0, false);
+    view.setUint32(16, offset >>> 0, false);
+    frame.set(payload, FRAME_HEADER_SIZE);
+    return frame.buffer;
+}
+
+/** Decode a raw binary transfer frame into metadata + zero-copy Uint8Array payload view. */
+function decodeBinaryChunkFrame(ab) {
+    if (!ab || ab.byteLength < FRAME_HEADER_SIZE) return null;
+    const view = new DataView(ab);
+    if (view.getUint32(0, false) !== FRAME_MAGIC) return null;
+    const fileIndex = view.getUint16(4, false);
+    const flags = view.getUint16(6, false);
+    const chunkIndex = view.getUint32(8, false);
+    const offsetHigh = view.getUint32(12, false);
+    const offsetLow = view.getUint32(16, false);
+    const offset = offsetHigh * 0x100000000 + offsetLow;
+    const payload = new Uint8Array(ab, FRAME_HEADER_SIZE);
+    return { fileIndex, flags, chunkIndex, offset, payload };
+}
+
 // Helper: Determine file icon by filename extension
 function getFileIcon(filename) {
     if (!filename) return 'file-text';
-    const ext = filename.split('.').pop().toLowerCase();
+    const ext = getFileExtension(filename);
     if (['pdf'].includes(ext)) return 'file-text';
     if (['doc', 'docx', 'txt', 'rtf', 'odt', 'pages', 'md', 'csv', 'xlsx', 'xls', 'pptx', 'ppt'].includes(ext)) return 'file-text';
     if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'heic', 'tiff'].includes(ext)) return 'image';
-    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'iso', 'apk'].includes(ext)) return 'archive';
+    if (ARCHIVE_EXTENSIONS.has(ext)) return 'archive';
     if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'wma', 'opus'].includes(ext)) return 'music';
     if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'wmv', '3gp', 'flv'].includes(ext)) return 'video';
     if (['js', 'ts', 'html', 'css', 'json', 'py', 'java', 'c', 'cpp', 'cs', 'php', 'rb', 'go', 'rs', 'sh', 'xml', 'sql'].includes(ext)) return 'code-2';
@@ -136,8 +344,10 @@ function formatEta(seconds) {
     if (!seconds || seconds <= 0 || !isFinite(seconds)) return '--';
     if (seconds < 1) return '< 1s';
     if (seconds < 60) return `${Math.ceil(seconds)}s`;
-    const m = Math.floor(seconds / 60);
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
     const s = Math.ceil(seconds % 60);
+    if (h > 0) return `${h}h ${m}m`;
     return `${m}m ${s}s`;
 }
 
@@ -232,10 +442,31 @@ function startMetrics(mode, totalBytes, firstFileSize) {
         currentFileSize: firstFileSize || 0,
         lastCalcTime: now,
         lastCalcBytes: 0,
+        lastUiUpdateTime: now,
+        uiScheduled: false,
         speedSamples: [],
         currentSpeed: 0
     };
     updateMetricsUI();
+}
+
+function scheduleMetricsUI(force = false) {
+    const now = performance.now();
+    if (force || !metrics.lastUiUpdateTime || (now - metrics.lastUiUpdateTime) >= 80) {
+        metrics.lastUiUpdateTime = now;
+        metrics.uiScheduled = false;
+        updateMetricsUI();
+        return;
+    }
+    if (!metrics.uiScheduled) {
+        metrics.uiScheduled = true;
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+        raf(() => {
+            metrics.uiScheduled = false;
+            metrics.lastUiUpdateTime = performance.now();
+            if (metrics.active) updateMetricsUI();
+        });
+    }
 }
 
 function recordProgressBytes(bytesAdded) {
@@ -246,13 +477,13 @@ function recordProgressBytes(bytesAdded) {
     const now = performance.now();
     const elapsedSinceLast = (now - metrics.lastCalcTime) / 1000;
     
-    // Update rolling average speed every ~150ms for responsive and smooth UI
+    // Update rolling average speed every ~150ms for smooth, accurate heavy-file telemetry
     if (elapsedSinceLast >= 0.15) {
         const bytesInInterval = metrics.transferredTotalBytes - metrics.lastCalcBytes;
         const instantSpeed = bytesInInterval / elapsedSinceLast;
         
         metrics.speedSamples.push(instantSpeed);
-        if (metrics.speedSamples.length > 5) metrics.speedSamples.shift();
+        if (metrics.speedSamples.length > 8) metrics.speedSamples.shift();
         
         const sum = metrics.speedSamples.reduce((a, b) => a + b, 0);
         metrics.currentSpeed = sum / metrics.speedSamples.length;
@@ -261,7 +492,7 @@ function recordProgressBytes(bytesAdded) {
         metrics.lastCalcBytes = metrics.transferredTotalBytes;
     }
     
-    updateMetricsUI();
+    scheduleMetricsUI(false);
 }
 
 function updateMetricsUI() {
@@ -312,9 +543,14 @@ function updateMetricsUI() {
 function initPeer() {
     // Generate a shorter, readable ID (optional, PeerJS generates longer ones by default)
     const customId = Math.random().toString(36).substr(2, 6).toUpperCase();
+    const profile = getActiveProfile();
     
     peer = new Peer(customId, {
-        debug: 3
+        debug: 1,
+        config: {
+            iceServers: profile.iceServers,
+            iceCandidatePoolSize: profile.iceCandidatePoolSize
+        }
     });
 
     peer.on('open', (id) => {
@@ -349,8 +585,12 @@ function initPeer() {
         }, 5000);
     });
 
-    // Handle Incoming Connection
+    // Handle Incoming Connection (route fast binary lanes separately from primary control channel)
     peer.on('connection', (conn) => {
+        if (conn && conn.metadata && conn.metadata.role === 'fast-lane') {
+            registerIncomingFastLane(conn);
+            return;
+        }
         handleConnection(conn);
     });
 }
@@ -361,6 +601,8 @@ function refreshConnection() {
     statusDot.className = 'status-dot offline';
     statusText.textContent = 'Refreshing ID & server...';
     showToast('Refreshing Connection & ID...');
+
+    closeFastLanes();
 
     if (currentConn) {
         try { currentConn.close(); } catch (e) {}
@@ -387,20 +629,674 @@ if (refreshBtn) {
     });
 }
 
+// --- Fast Multi-Lane Binary Transport Helpers ---
+function generateSessionId() {
+    return Math.random().toString(36).slice(2, 10).toUpperCase();
+}
+
+function getOptimalChunkSize(conn, isRawLane = false, profileCap = CHUNK_SIZE) {
+    const rawLimit = conn && conn.peerConnection && conn.peerConnection.sctp
+        ? conn.peerConnection.sctp.maxMessageSize
+        : 0;
+    const overhead = isRawLane ? FRAME_HEADER_SIZE : 256;
+    if (rawLimit && Number.isFinite(rawLimit) && rawLimit > 16384) {
+        const capped = Math.min(rawLimit - overhead, profileCap);
+        return Math.max(16 * 1024, capped);
+    }
+    return isRawLane ? Math.min(64 * 1024, profileCap) : Math.min(FALLBACK_SAFE_CHUNK_SIZE, profileCap);
+}
+
+function wakeSendWaiters() {
+    senderFlowState.waiters.forEach(fn => {
+        try { fn(); } catch (e) {}
+    });
+}
+
+function updateChannelBadgeUI(text) {
+    if (!transferChannelBadge) return;
+    if (text) {
+        transferChannelBadge.textContent = text;
+        transferChannelBadge.classList.remove('hidden');
+    } else {
+        transferChannelBadge.classList.add('hidden');
+    }
+}
+
+function closeFastLanes() {
+    fastLanes.forEach(lane => {
+        lane.closed = true;
+        lane.open = false;
+        if (lane.conn) {
+            try { lane.conn.close(); } catch (e) {}
+        }
+    });
+    fastLanes = [];
+    wakeSendWaiters();
+}
+
+function openFastLanes(targetPeerId, sessionId, laneCount) {
+    if (!peer || peer.destroyed || !targetPeerId || laneCount <= 0) return;
+    closeFastLanes();
+    const profile = getActiveProfile();
+
+    for (let idx = 0; idx < laneCount; idx++) {
+        try {
+            const laneConn = peer.connect(targetPeerId, {
+                reliable: true,
+                serialization: 'none',
+                metadata: { role: 'fast-lane', sessionId, laneIndex: idx }
+            });
+            const laneObj = {
+                laneIndex: idx,
+                sessionId,
+                conn: laneConn,
+                dc: null,
+                open: false,
+                closed: false
+            };
+            fastLanes.push(laneObj);
+
+            laneConn.on('open', () => {
+                if (laneObj.closed || isTransferAborted) {
+                    try { laneConn.close(); } catch (e) {}
+                    return;
+                }
+                const dc = laneConn.dataChannel;
+                laneObj.dc = dc || null;
+                if (dc) {
+                    try {
+                        dc.binaryType = 'arraybuffer';
+                        dc.bufferedAmountLowThreshold = profile.lowWater;
+                        dc.onbufferedamountlow = () => wakeSendWaiters();
+                    } catch (e) {}
+                }
+                laneObj.open = true;
+                const openCount = fastLanes.filter(l => l.open).length;
+                if (metrics.active && metrics.mode === 'send') {
+                    updateChannelBadgeUI(`${openCount}× Raw Turbo`);
+                }
+                wakeSendWaiters();
+            });
+
+            laneConn.on('close', () => {
+                laneObj.open = false;
+                laneObj.closed = true;
+                wakeSendWaiters();
+            });
+
+            laneConn.on('error', () => {
+                laneObj.open = false;
+                laneObj.closed = true;
+                wakeSendWaiters();
+            });
+        } catch (e) {
+            console.warn('Fast lane setup skipped:', e);
+        }
+    }
+}
+
+function registerIncomingFastLane(conn) {
+    const laneSession = conn.metadata && conn.metadata.sessionId;
+    if (incomingSessionId && laneSession && laneSession !== incomingSessionId) {
+        try { conn.close(); } catch (e) {}
+        return;
+    }
+
+    const laneObj = {
+        laneIndex: (conn.metadata && conn.metadata.laneIndex) || 0,
+        sessionId: laneSession || '',
+        conn,
+        dc: null,
+        open: false,
+        closed: false
+    };
+    fastLanes.push(laneObj);
+
+    const setupChannel = () => {
+        laneObj.open = true;
+        const dc = conn.dataChannel;
+        laneObj.dc = dc || null;
+        if (dc) {
+            try { dc.binaryType = 'arraybuffer'; } catch (e) {}
+        }
+        const openCount = fastLanes.filter(l => l.open).length;
+        if (metrics.active && metrics.mode === 'receive') {
+            const activeStorage = Array.from(activePipelines.values()).some(p => p.storageMode !== 'chunked-blob');
+            updateChannelBadgeUI(`${openCount}× Raw Turbo${activeStorage ? ' • Disk Stream' : ''}`);
+        }
+    };
+
+    if (conn.open) {
+        setupChannel();
+    } else {
+        conn.on('open', setupChannel);
+    }
+
+    conn.on('data', (raw) => {
+        if (isTransferAborted || !raw) return;
+        if (raw instanceof ArrayBuffer) {
+            const frame = decodeBinaryChunkFrame(raw);
+            if (frame) {
+                handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
+            }
+        } else if (ArrayBuffer.isView(raw)) {
+            const copy = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+            const frame = decodeBinaryChunkFrame(copy);
+            if (frame) {
+                handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
+            }
+        } else if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+            raw.arrayBuffer().then(ab => {
+                if (isTransferAborted) return;
+                const frame = decodeBinaryChunkFrame(ab);
+                if (frame) {
+                    handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
+                }
+            }).catch(() => {});
+        }
+    });
+
+    conn.on('close', () => {
+        laneObj.open = false;
+        laneObj.closed = true;
+    });
+
+    conn.on('error', () => {
+        laneObj.open = false;
+        laneObj.closed = true;
+    });
+}
+
+// --- Zero-OOM Receiver Disk Streaming & Reassembly Pipeline ---
+function canUseOpfsWritable() {
+    return typeof navigator !== 'undefined' &&
+        navigator.storage &&
+        typeof navigator.storage.getDirectory === 'function' &&
+        typeof FileSystemFileHandle !== 'undefined' &&
+        FileSystemFileHandle.prototype &&
+        typeof FileSystemFileHandle.prototype.createWritable === 'function';
+}
+
+async function cleanupStaleOpfsFiles() {
+    if (!canUseOpfsWritable()) return;
+    try {
+        const root = await navigator.storage.getDirectory();
+        const toDelete = [];
+        for await (const [name] of root.entries()) {
+            if (name.startsWith(OPFS_TEMP_PREFIX)) {
+                toDelete.push(name);
+            }
+        }
+        for (const name of toDelete) {
+            try { await root.removeEntry(name); } catch (e) {}
+        }
+    } catch (e) {}
+}
+
+function scheduleOpfsFileRemoval(opfsFileName, delayMs = 120000) {
+    if (!opfsFileName || !canUseOpfsWritable()) return;
+    const timer = setTimeout(async () => {
+        try {
+            const root = await navigator.storage.getDirectory();
+            await root.removeEntry(opfsFileName);
+        } catch (e) {}
+    }, delayMs);
+    opfsCleanupTimers.push(timer);
+}
+
+function abortActivePipelines() {
+    activePipelines.forEach(pipeline => {
+        pipeline.aborted = true;
+        if (pipeline.writable) {
+            try { pipeline.writable.abort(); } catch (e) {}
+        }
+        if (pipeline.opfsFileName) {
+            scheduleOpfsFileRemoval(pipeline.opfsFileName, 100);
+        }
+    });
+    activePipelines.clear();
+    earlyChunkQueue.clear();
+    if (preopenedDirectSave && preopenedDirectSave.writable) {
+        try { preopenedDirectSave.writable.abort(); } catch (e) {}
+    }
+    preopenedDirectSave = null;
+}
+
+function createReceivePipeline(data) {
+    const fileIndex = data.index || 0;
+    const expectedSize = Number(data.size) || 0;
+    const meta = incomingFiles[fileIndex] || {};
+    const mimeType = data.mimeType || meta.mimeType || meta.type || resolveFileMimeType({ name: data.name });
+    const useDirect = preopenedDirectSave && preopenedDirectSave.fileIndex === fileIndex;
+    const useOpfs = !useDirect && expectedSize >= DISK_STREAM_THRESHOLD && canUseOpfsWritable();
+
+    const pipeline = {
+        fileIndex,
+        name: data.name,
+        expectedSize,
+        mimeType,
+        storageMode: useDirect ? 'direct-handle' : (useOpfs ? 'opfs' : 'chunked-blob'),
+        pendingChunks: new Map(),
+        nextContiguousOffset: 0,
+        sequentialReceiveCursor: 0,
+        receivedTotalBytes: 0,
+        lastAckSent: 0,
+        stagingChunks: [],
+        stagingBytes: 0,
+        consolidatedBlobs: [],
+        crc32: 0xFFFFFFFF,
+        computeCrc: data.checksumMode === 'crc32' || expectedSize > 0,
+        streamEndMeta: null,
+        finalizing: false,
+        finalized: false,
+        aborted: false,
+        opfsFileName: null,
+        opfsHandle: null,
+        directFileHandle: useDirect ? preopenedDirectSave.fileHandle : null,
+        directSavedName: useDirect ? preopenedDirectSave.name : null,
+        writable: useDirect ? preopenedDirectSave.writable : null,
+        storageReadyPromise: Promise.resolve(),
+        writeQueue: Promise.resolve()
+    };
+
+    if (useDirect) {
+        preopenedDirectSave = null;
+    } else if (useOpfs) {
+        const safeName = (data.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64);
+        const opfsName = `${OPFS_TEMP_PREFIX}${Date.now()}-${fileIndex}-${safeName}`;
+        pipeline.opfsFileName = opfsName;
+        pipeline.storageReadyPromise = (async () => {
+            try {
+                const root = await navigator.storage.getDirectory();
+                const handle = await root.getFileHandle(opfsName, { create: true });
+                const writable = await handle.createWritable();
+                if (pipeline.aborted) {
+                    try { await writable.abort(); } catch (e) {}
+                    try { await root.removeEntry(opfsName); } catch (e) {}
+                    return;
+                }
+                pipeline.opfsHandle = handle;
+                pipeline.writable = writable;
+            } catch (err) {
+                console.warn('OPFS unavailable for this transfer, falling back to chunked Blob:', err);
+                pipeline.storageMode = 'chunked-blob';
+                pipeline.opfsFileName = null;
+                pipeline.opfsHandle = null;
+                pipeline.writable = null;
+            }
+        })();
+    }
+
+    return pipeline;
+}
+
+function flushPipelineStaging(pipeline, forceAll = false) {
+    if (pipeline.stagingChunks.length === 0) return;
+
+    if (pipeline.storageMode === 'chunked-blob') {
+        if (forceAll || pipeline.stagingBytes >= BLOB_COMPACT_THRESHOLD) {
+            pipeline.consolidatedBlobs.push(new Blob(pipeline.stagingChunks));
+            pipeline.stagingChunks = [];
+            pipeline.stagingBytes = 0;
+            if (pipeline.fileIndex === receiveState.currentFileIndex) {
+                receiveState.currentChunks = [];
+            }
+        }
+        return;
+    }
+
+    if (forceAll || pipeline.stagingBytes >= DISK_WRITE_BATCH_BYTES) {
+        const batchBlob = new Blob(pipeline.stagingChunks);
+        pipeline.stagingChunks = [];
+        pipeline.stagingBytes = 0;
+        if (pipeline.fileIndex === receiveState.currentFileIndex) {
+            receiveState.currentChunks = [];
+        }
+
+        pipeline.writeQueue = pipeline.writeQueue.then(async () => {
+            await pipeline.storageReadyPromise;
+            if (pipeline.aborted) return;
+            if (pipeline.storageMode !== 'chunked-blob' && pipeline.writable) {
+                await pipeline.writable.write(batchBlob);
+            } else {
+                pipeline.consolidatedBlobs.push(batchBlob);
+            }
+        }).catch(err => {
+            console.error('Disk stream write failed:', err);
+            pipeline.aborted = true;
+            isTransferAborted = true;
+            showToast('Disk write failed (insufficient space or permission error).', 'error');
+            if (currentConn && currentConn.open) {
+                try { currentConn.send({ type: 'cancel' }); } catch (e) {}
+            }
+            transferZone.classList.add('hidden');
+        });
+    }
+}
+
+function handleIncomingChunkPayload(fileIndex, offset, rawData, chunkIndex) {
+    if (isTransferAborted) return;
+
+    let payload = rawData;
+    if (payload instanceof ArrayBuffer) {
+        payload = new Uint8Array(payload);
+    } else if (ArrayBuffer.isView(payload)) {
+        payload = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+    } else if (!payload) {
+        return;
+    }
+
+    const pipeline = activePipelines.get(fileIndex);
+    if (!pipeline) {
+        // Buffer early fast-lane chunks arriving ahead of stream-start
+        if (!earlyChunkQueue.has(fileIndex)) earlyChunkQueue.set(fileIndex, []);
+        earlyChunkQueue.get(fileIndex).push({ offset, payload, chunkIndex });
+        return;
+    }
+    if (pipeline.aborted || pipeline.finalized) return;
+
+    const byteLen = payload.byteLength || payload.size || 0;
+    const chunkOffset = (typeof offset === 'number' && Number.isFinite(offset))
+        ? offset
+        : pipeline.sequentialReceiveCursor;
+    pipeline.sequentialReceiveCursor = Math.max(pipeline.sequentialReceiveCursor, chunkOffset + byteLen);
+
+    // Ignore duplicate chunks already committed
+    if (chunkOffset < pipeline.nextContiguousOffset || pipeline.pendingChunks.has(chunkOffset)) {
+        return;
+    }
+
+    pipeline.receivedTotalBytes += byteLen;
+    if (fileIndex === receiveState.currentFileIndex) {
+        receiveState.receivedBytesForFile = pipeline.receivedTotalBytes;
+    }
+    recordProgressBytes(byteLen);
+
+    pipeline.pendingChunks.set(chunkOffset, payload);
+
+    // Drain contiguous in-order chunks
+    while (pipeline.pendingChunks.has(pipeline.nextContiguousOffset)) {
+        const nextChunk = pipeline.pendingChunks.get(pipeline.nextContiguousOffset);
+        pipeline.pendingChunks.delete(pipeline.nextContiguousOffset);
+        const len = nextChunk.byteLength || nextChunk.size || 0;
+        pipeline.nextContiguousOffset += len;
+
+        if (pipeline.computeCrc && nextChunk instanceof Uint8Array) {
+            pipeline.crc32 = crc32Update(pipeline.crc32, nextChunk);
+        }
+        pipeline.stagingChunks.push(nextChunk);
+        pipeline.stagingBytes += len;
+
+        if (pipeline.storageMode === 'chunked-blob' && pipeline.consolidatedBlobs.length === 0 && fileIndex === receiveState.currentFileIndex) {
+            receiveState.currentChunks = pipeline.stagingChunks;
+        }
+    }
+
+    flushPipelineStaging(pipeline, false);
+
+    // Send receiver disk-commit flow-ack backpressure signal every 4 MB
+    if (currentConn && currentConn.open && (pipeline.nextContiguousOffset - pipeline.lastAckSent) >= FLOW_ACK_INTERVAL_BYTES) {
+        pipeline.lastAckSent = pipeline.nextContiguousOffset;
+        try {
+            currentConn.send({
+                type: 'flow-ack',
+                fileIndex: pipeline.fileIndex,
+                ackedBytes: pipeline.nextContiguousOffset
+            });
+        } catch (e) {}
+    }
+
+    if (pipeline.streamEndMeta) {
+        maybeFinalizePipeline(pipeline);
+    }
+}
+
+function triggerBrowserDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function completeBatchSuccessUI(lastUniqueName, lastWasRenamed, anyMismatch) {
+    const totalCount = incomingFiles.length || 1;
+    const totalDurationSec = Math.max(0.1, (performance.now() - metrics.startTime) / 1000);
+    const avgSpeed = metrics.transferredTotalBytes / totalDurationSec;
+    const allDirect = receivedBlobs.length > 0 && receivedBlobs.every(b => b.savedDirectly);
+    const allVerified = receivedBlobs.length > 0 && receivedBlobs.every(b => b.verified);
+
+    metrics.active = false;
+    updateMetricsUI();
+
+    if (currentConn && currentConn.open) {
+        try { currentConn.send({ type: 'batch-complete' }); } catch (e) {}
+    }
+
+    const msg = anyMismatch
+        ? `Transfer finished with integrity warning — please verify the saved file.`
+        : totalCount > 1
+            ? `${totalCount} File(s) received and ${allDirect ? 'saved directly to disk' : 'downloaded'} successfully!`
+            : lastWasRenamed
+                ? `Saved as "${lastUniqueName}" (numbered sequentially)`
+                : allDirect
+                    ? `"${lastUniqueName}" saved directly to disk!`
+                    : `${isArchiveFile(lastUniqueName) ? 'Archive' : 'File'} received and saved successfully!`;
+
+    setTimeout(() => {
+        showSuccess(
+            msg,
+            true,
+            metrics.transferredTotalBytes,
+            avgSpeed,
+            totalDurationSec,
+            allVerified && !anyMismatch
+        );
+        transferZone.classList.add('hidden');
+        updateChannelBadgeUI('');
+    }, 350);
+}
+
+function maybeFinalizePipeline(pipeline) {
+    if (!pipeline || pipeline.aborted || pipeline.finalizing || pipeline.finalized || !pipeline.streamEndMeta) {
+        return;
+    }
+
+    const endData = pipeline.streamEndMeta;
+    const expectedSize = typeof endData.size === 'number' ? endData.size : pipeline.expectedSize;
+
+    // Wait until all bytes up to expectedSize have arrived across parallel lanes
+    if (expectedSize > 0 && pipeline.nextContiguousOffset < expectedSize) {
+        return;
+    }
+
+    pipeline.finalizing = true;
+
+    // Fast synchronous completion path for small/medium Blob files & synchronous tests
+    if (pipeline.storageMode === 'chunked-blob' && pipeline.pendingChunks.size === 0) {
+        pipeline.finalized = true;
+        const uniqueName = getUniqueDownloadName(endData.name);
+        const wasRenamed = uniqueName !== endData.name;
+        const allParts = pipeline.consolidatedBlobs.length > 0
+            ? [...pipeline.consolidatedBlobs, ...pipeline.stagingChunks]
+            : pipeline.stagingChunks;
+        const blob = new Blob(allParts, { type: pipeline.mimeType || 'application/octet-stream' });
+
+        // Free intermediate chunk arrays immediately
+        pipeline.consolidatedBlobs = [];
+        pipeline.stagingChunks = [];
+        pipeline.stagingBytes = 0;
+        receiveState.currentChunks = [];
+
+        const sizeOk = expectedSize === 0 || blob.size === expectedSize;
+        const computedCrc = crc32Finish(pipeline.crc32);
+        const crcOk = endData.checksum === undefined || computedCrc === endData.checksum;
+        const verified = sizeOk && crcOk;
+
+        if (!verified) {
+            showToast(`Integrity warning on "${uniqueName}" — file may be incomplete.`, 'error');
+        }
+
+        receivedBlobs.push({
+            name: uniqueName,
+            originalName: endData.name,
+            blob: blob,
+            size: blob.size,
+            wasRenamed: wasRenamed,
+            verified: verified
+        });
+
+        triggerBrowserDownload(blob, uniqueName);
+        if (wasRenamed) {
+            showToast(`Saved as "${uniqueName}" (filename already exists)`);
+        }
+
+        if (currentConn && currentConn.open) {
+            try {
+                currentConn.send({
+                    type: 'file-verified',
+                    index: pipeline.fileIndex,
+                    ok: verified,
+                    size: blob.size
+                });
+            } catch (e) {}
+        }
+
+        activePipelines.delete(pipeline.fileIndex);
+        const totalCount = incomingFiles.length || 1;
+        if (receivedBlobs.length >= totalCount && activePipelines.size === 0) {
+            const anyMismatch = receivedBlobs.some(b => !b.verified);
+            completeBatchSuccessUI(uniqueName, wasRenamed, anyMismatch);
+        }
+        return;
+    }
+
+    // Async Disk-Backed Finalization (OPFS / Direct File System Access)
+    (async () => {
+        try {
+            await pipeline.storageReadyPromise;
+            flushPipelineStaging(pipeline, true);
+            await pipeline.writeQueue;
+            if (pipeline.aborted) return;
+
+            let savedBlob = null;
+            let savedName = getUniqueDownloadName(endData.name);
+            let wasRenamed = savedName !== endData.name;
+            let finalSize = pipeline.nextContiguousOffset;
+
+            if (pipeline.storageMode === 'direct-handle' && pipeline.writable) {
+                await pipeline.writable.close();
+                savedName = pipeline.directSavedName || endData.name;
+                wasRenamed = false;
+            } else if (pipeline.storageMode === 'opfs' && pipeline.writable && pipeline.opfsHandle) {
+                await pipeline.writable.close();
+                const diskFile = await pipeline.opfsHandle.getFile();
+                savedBlob = diskFile;
+                finalSize = diskFile.size;
+                triggerBrowserDownload(diskFile, savedName);
+                if (wasRenamed) {
+                    showToast(`Saved as "${savedName}" (filename already exists)`);
+                }
+            } else {
+                const allParts = [...pipeline.consolidatedBlobs, ...pipeline.stagingChunks];
+                savedBlob = new Blob(allParts, { type: pipeline.mimeType || 'application/octet-stream' });
+                pipeline.consolidatedBlobs = [];
+                pipeline.stagingChunks = [];
+                pipeline.stagingBytes = 0;
+                finalSize = savedBlob.size;
+                triggerBrowserDownload(savedBlob, savedName);
+            }
+
+            receiveState.currentChunks = [];
+            pipeline.finalized = true;
+
+            const sizeOk = expectedSize === 0 || finalSize === expectedSize;
+            const computedCrc = crc32Finish(pipeline.crc32);
+            const crcOk = endData.checksum === undefined || computedCrc === endData.checksum;
+            const verified = sizeOk && crcOk;
+
+            if (!verified) {
+                showToast(`Archive integrity mismatch on "${savedName}"!`, 'error');
+            }
+
+            receivedBlobs.push({
+                name: savedName,
+                originalName: endData.name,
+                blob: savedBlob,
+                size: finalSize,
+                wasRenamed: wasRenamed,
+                verified: verified,
+                savedDirectly: pipeline.storageMode === 'direct-handle',
+                opfsFileName: pipeline.opfsFileName
+            });
+
+            if (currentConn && currentConn.open) {
+                try {
+                    currentConn.send({
+                        type: 'file-verified',
+                        index: pipeline.fileIndex,
+                        ok: verified,
+                        size: finalSize
+                    });
+                } catch (e) {}
+            }
+
+            activePipelines.delete(pipeline.fileIndex);
+            const totalCount = incomingFiles.length || 1;
+            if (receivedBlobs.length >= totalCount && activePipelines.size === 0) {
+                const anyMismatch = receivedBlobs.some(b => !b.verified);
+                completeBatchSuccessUI(savedName, wasRenamed, anyMismatch);
+            }
+        } catch (err) {
+            console.error('Failed finalizing disk stream:', err);
+            showToast(`Error saving "${endData.name}": ${err.message || err}`, 'error');
+        }
+    })();
+}
+
+function sendMetadataBatch(conn) {
+    if (!conn || !conn.open || currentFiles.length === 0) return;
+    transferSessionId = generateSessionId();
+    const totalSize = currentFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+
+    conn.send({
+        type: 'metadata-batch',
+        protocol: 'sw-v2',
+        sessionId: transferSessionId,
+        files: currentFiles.map(f => ({
+            name: f.name,
+            size: f.size,
+            type: resolveFileMimeType(f),
+            isArchive: isArchiveFile(f.name)
+        }))
+    });
+
+    // Proactively open parallel raw binary lanes while receiver reviews the transfer modal
+    const profile = getActiveProfile();
+    if (totalSize >= 1024 * 1024 && profile.maxLanes > 1 && conn.peer) {
+        const desiredLanes = totalSize >= 25 * 1024 * 1024
+            ? profile.maxLanes
+            : Math.min(2, profile.maxLanes);
+        openFastLanes(conn.peer, transferSessionId, desiredLanes);
+    }
+
+    showToast(`Connected! Sending transfer request for ${currentFiles.length} file(s)...`);
+}
+
 function handleConnection(conn) {
     currentConn = conn;
     
     conn.on('open', () => {
         console.log("Connection established with:", conn.peer);
         if (radarContainer) radarContainer.classList.add('hidden');
+        renderSelectedFilesPanel();
         
         // If we have files ready to send, initiate the metadata exchange
         if (currentFiles.length > 0) {
-            conn.send({
-                type: 'metadata-batch',
-                files: currentFiles.map(f => ({ name: f.name, size: f.size, type: f.type }))
-            });
-            showToast(`Connected! Sending transfer request for ${currentFiles.length} file(s)...`);
+            sendMetadataBatch(conn);
         }
     });
 
@@ -410,13 +1306,55 @@ function handleConnection(conn) {
         if (data.type === 'metadata-batch') {
             // Sender sent batch metadata, ask for acceptance
             incomingFiles = data.files || [];
+            incomingSessionId = data.sessionId || '';
             const totalSize = incomingFiles.reduce((acc, f) => acc + (f.size || 0), 0);
-            const firstFile = incomingFiles[0] || { name: 'Document' };
+            const firstFile = incomingFiles[0] || { name: 'File' };
             const names = incomingFiles.map(f => f.name).join(', ');
+            const hasArchive = incomingFiles.some(f => f.isArchive || isArchiveFile(f.name));
+            const isHeavy = totalSize >= HEAVY_FILE_THRESHOLD;
+
+            if (incomingModalTitle) {
+                if (hasArchive && isHeavy) {
+                    incomingModalTitle.textContent = 'Incoming Heavy Archive';
+                } else if (hasArchive) {
+                    incomingModalTitle.textContent = 'Incoming Archive';
+                } else if (isHeavy) {
+                    incomingModalTitle.textContent = 'Incoming Heavy File';
+                } else {
+                    incomingModalTitle.textContent = incomingFiles.length > 1 ? 'Incoming Files' : 'Incoming File';
+                }
+            }
             
             incomingFileInfo.textContent = incomingFiles.length > 1
-                ? `${incomingFiles.length} Documents: ${names.length > 36 ? names.substring(0, 33) + '...' : names} (${formatBytes(totalSize)})`
+                ? `${incomingFiles.length} Files: ${names.length > 36 ? names.substring(0, 33) + '...' : names} (${formatBytes(totalSize)})`
                 : `"${firstFile.name}" (${formatBytes(totalSize)})`;
+
+            if (incomingSubText) {
+                const archiveTag = getArchiveLabel(firstFile.name);
+                incomingSubText.textContent = archiveTag
+                    ? `${archiveTag} Archive • Turbo Multi-Lane P2P`
+                    : 'High-Speed Peer-to-Peer Transfer';
+            }
+
+            if (incomingHeavyBanner) {
+                if (isHeavy || (hasArchive && totalSize >= 10 * 1024 * 1024)) {
+                    const diskCapable = canUseOpfsWritable();
+                    incomingHeavyBanner.textContent = diskCapable
+                        ? `Heavy Transfer (${formatBytes(totalSize)}) — Zero-RAM Disk Streaming & CRC32 Verification Active`
+                        : `Heavy Transfer (${formatBytes(totalSize)}) — Chunked Streaming & CRC32 Verification Active`;
+                    incomingHeavyBanner.classList.remove('hidden');
+                } else {
+                    incomingHeavyBanner.classList.add('hidden');
+                }
+            }
+
+            if (acceptDirectBtn) {
+                if (incomingFiles.length === 1 && totalSize >= HEAVY_FILE_THRESHOLD && 'showSaveFilePicker' in window) {
+                    acceptDirectBtn.classList.remove('hidden');
+                } else {
+                    acceptDirectBtn.classList.add('hidden');
+                }
+            }
             
             if (incomingDocIcon) {
                 incomingDocIcon.setAttribute('data-lucide', getFileIcon(firstFile.name));
@@ -425,23 +1363,53 @@ function handleConnection(conn) {
             lucide.createIcons();
 
         } else if (data.type === 'stream-start') {
-            // Streaming start for incoming document
+            // Streaming start for incoming file
             isTransferAborted = false;
+            const fileIdx = data.index || 0;
+            const pipeline = createReceivePipeline(data);
+            activePipelines.set(fileIdx, pipeline);
+
+            receiveState.active = true;
             receiveState.currentChunks = [];
             receiveState.receivedBytesForFile = 0;
-            receiveState.currentFileIndex = data.index || 0;
+            receiveState.currentFileIndex = fileIdx;
 
             transferZone.classList.remove('hidden');
             if (radarContainer) radarContainer.classList.add('hidden');
             if (transferInfo) transferInfo.classList.remove('hidden');
 
-            if (transferBadgeText) transferBadgeText.textContent = "📥 Downloading Document";
-            if (progressStatusLabel) progressStatusLabel.textContent = "High-Speed P2P Downloading...";
+            const isArch = isArchiveFile(data.name);
+            const noun = isArch ? 'Archive' : 'File';
+            if (transferBadgeText) transferBadgeText.textContent = `📥 Downloading ${noun}`;
+            if (progressStatusLabel) {
+                progressStatusLabel.textContent = pipeline.storageMode === 'chunked-blob'
+                    ? 'High-Speed P2P Downloading...'
+                    : 'Turbo P2P Disk Streaming...';
+            }
+
+            const extBadge = getArchiveLabel(data.name);
+            if (fileFormatBadge) {
+                if (extBadge) {
+                    fileFormatBadge.textContent = extBadge;
+                    fileFormatBadge.classList.remove('hidden');
+                } else {
+                    fileFormatBadge.classList.add('hidden');
+                }
+            }
+
+            const openLaneCount = fastLanes.filter(l => l.open).length;
+            if (openLaneCount > 0) {
+                updateChannelBadgeUI(`${openLaneCount}× Raw Turbo${pipeline.storageMode !== 'chunked-blob' ? ' • Disk Stream' : ''}`);
+            } else if (pipeline.storageMode !== 'chunked-blob') {
+                updateChannelBadgeUI('Disk Stream');
+            } else {
+                updateChannelBadgeUI('');
+            }
             
             const totalCount = incomingFiles.length || 1;
             transferTitle.textContent = totalCount > 1 
-                ? `Downloading (${(data.index || 0) + 1}/${totalCount}): ${data.name}`
-                : `Downloading Document...`;
+                ? `Downloading (${fileIdx + 1}/${totalCount}): ${data.name}`
+                : `Downloading ${noun}...`;
             
             fileNameText.textContent = data.name;
             fileNameText.title = data.name;
@@ -449,7 +1417,7 @@ function handleConnection(conn) {
 
             if (batchCountBadge) {
                 if (totalCount > 1) {
-                    batchCountBadge.textContent = `${(data.index || 0) + 1} / ${totalCount}`;
+                    batchCountBadge.textContent = `${fileIdx + 1} / ${totalCount}`;
                     batchCountBadge.classList.remove('hidden');
                 } else {
                     batchCountBadge.classList.add('hidden');
@@ -469,87 +1437,65 @@ function handleConnection(conn) {
                 }
             }
 
-            // Start telemetry tracker if first document
-            if (data.index === 0 || !metrics.active) {
+            // Start telemetry tracker if first file
+            if (fileIdx === 0 || !metrics.active) {
                 const totalBatchSize = incomingFiles.reduce((acc, f) => acc + (f.size || 0), 0) || data.size;
                 startMetrics('receive', totalBatchSize, data.size);
             } else {
                 metrics.currentFileBytes = 0;
                 metrics.currentFileSize = data.size || 0;
-                updateMetricsUI();
+                scheduleMetricsUI(true);
+            }
+
+            // Flush any fast-lane chunks that arrived just before stream-start
+            if (earlyChunkQueue.has(fileIdx)) {
+                const queued = earlyChunkQueue.get(fileIdx);
+                earlyChunkQueue.delete(fileIdx);
+                queued.forEach(item => {
+                    handleIncomingChunkPayload(fileIdx, item.offset, item.payload, item.chunkIndex);
+                });
             }
 
         } else if (data.type === 'stream-chunk') {
-            // Incoming chunk of document
+            // Incoming chunk over control channel (fallback or small files)
             if (isTransferAborted) return;
-            receiveState.currentChunks.push(data.data);
-            const byteLen = data.data ? (data.data.byteLength || data.data.size || 0) : 0;
-            receiveState.receivedBytesForFile += byteLen;
-            recordProgressBytes(byteLen);
+            const fileIdx = typeof data.index === 'number' ? data.index : receiveState.currentFileIndex;
+            handleIncomingChunkPayload(fileIdx, data.offset, data.data, data.chunkIndex);
 
         } else if (data.type === 'stream-end') {
-            // Document complete -> assemble and automatically trigger download/save with serialized continuous naming
-            const meta = incomingFiles[data.index] || {};
-            const uniqueName = getUniqueDownloadName(data.name);
-            const wasRenamed = uniqueName !== data.name;
-            const blob = new Blob(receiveState.currentChunks, { type: meta.mimeType || meta.type || 'application/octet-stream' });
-            receivedBlobs.push({ 
-                name: uniqueName, 
-                originalName: data.name, 
-                blob: blob, 
-                size: blob.size,
-                wasRenamed: wasRenamed 
-            });
+            // Document/Archive stream complete -> verify size & CRC32 and save
+            const fileIdx = typeof data.index === 'number' ? data.index : receiveState.currentFileIndex;
+            let pipeline = activePipelines.get(fileIdx);
+            if (!pipeline) {
+                // Edge case: stream-end arrived without stream-start (legacy empty file)
+                pipeline = createReceivePipeline({ index: fileIdx, name: data.name, size: data.size || 0 });
+                activePipelines.set(fileIdx, pipeline);
+            }
+            pipeline.streamEndMeta = data;
+            maybeFinalizePipeline(pipeline);
 
-            // Instant auto download to user's device
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = uniqueName;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 30000);
-
-            if (wasRenamed) {
-                showToast(`Saved as "${uniqueName}" (filename already exists)`);
+        } else if (data.type === 'flow-ack') {
+            if (typeof data.fileIndex === 'number' && typeof data.ackedBytes === 'number') {
+                senderFlowState.ackedBytesByFile.set(data.fileIndex, data.ackedBytes);
+                wakeSendWaiters();
             }
 
-            const totalCount = incomingFiles.length || 1;
-            if (data.index === totalCount - 1) {
-                // All documents received!
-                const totalDurationSec = Math.max(0.1, (performance.now() - metrics.startTime) / 1000);
-                const avgSpeed = metrics.transferredTotalBytes / totalDurationSec;
-
-                setTimeout(() => {
-                    showSuccess(
-                        totalCount > 1 
-                            ? `${totalCount} Document(s) received and downloaded successfully!` 
-                            : wasRenamed 
-                                ? `Saved as "${uniqueName}" (numbered sequentially)` 
-                                : `Document received and saved successfully!`, 
-                        true, 
-                        metrics.transferredTotalBytes, 
-                        avgSpeed, 
-                        totalDurationSec
-                    );
-                    transferZone.classList.add('hidden');
-                }, 400);
+        } else if (data.type === 'file-verified') {
+            if (typeof data.index === 'number') {
+                senderFlowState.verifiedFiles.set(data.index, data);
+                wakeSendWaiters();
             }
+
+        } else if (data.type === 'batch-complete') {
+            senderFlowState.batchComplete = true;
+            wakeSendWaiters();
 
         } else if (data.type === 'file-part') {
             // Fallback for legacy single-buffer transmissions
             const uniqueName = getUniqueDownloadName(data.name);
             const wasRenamed = uniqueName !== data.name;
             const blob = new Blob([data.buffer]);
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = uniqueName;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 30000);
+            triggerBrowserDownload(blob, uniqueName);
 
             if (wasRenamed) {
                 showToast(`Saved as "${uniqueName}" (filename already exists)`);
@@ -560,7 +1506,8 @@ function handleConnection(conn) {
                 originalName: data.name, 
                 blob: blob, 
                 size: blob.size,
-                wasRenamed: wasRenamed 
+                wasRenamed: wasRenamed,
+                verified: true
             });
             const progress = Math.round(((data.index + 1) / (incomingFiles.length || 1)) * 100);
             updateProgress(progress);
@@ -569,11 +1516,12 @@ function handleConnection(conn) {
                 showSuccess(
                     wasRenamed 
                         ? `Saved as "${uniqueName}" (numbered sequentially)` 
-                        : `${incomingFiles.length} Document(s) received successfully.`, 
+                        : `${incomingFiles.length} File(s) received successfully.`, 
                     true, 
                     blob.size, 
                     0, 
-                    1
+                    1,
+                    true
                 );
                 transferZone.classList.add('hidden');
             } else {
@@ -581,29 +1529,52 @@ function handleConnection(conn) {
             }
 
         } else if (data.type === 'accept') {
-            // Receiver accepted, send all files with high-speed chunk streaming
+            receiverCapabilities = {
+                swV2: data.protocol === 'sw-v2',
+                supportsRawLanes: Boolean(data.supportsRawLanes),
+                supportsWindowAck: Boolean(data.supportsWindowAck)
+            };
+            // Receiver accepted, send all files with multi-lane high-speed streaming
             sendFileDataBatch();
 
         } else if (data.type === 'decline') {
+            closeFastLanes();
             showToast("Transfer declined by receiver.", "error");
             transferZone.classList.add('hidden');
             if (radarContainer) radarContainer.classList.add('hidden');
 
         } else if (data.type === 'cancel') {
             isTransferAborted = true;
+            metrics.active = false;
+            wakeSendWaiters();
+            closeFastLanes();
+            abortActivePipelines();
             transferZone.classList.add('hidden');
             if (radarContainer) radarContainer.classList.add('hidden');
+            updateChannelBadgeUI('');
             showToast("Transfer was cancelled by peer.", "error");
         }
     });
 
     conn.on('close', () => {
-        showToast("Connection closed.", "info");
+        if (metrics.active) {
+            isTransferAborted = true;
+            metrics.active = false;
+            wakeSendWaiters();
+            closeFastLanes();
+            abortActivePipelines();
+            transferZone.classList.add('hidden');
+            updateChannelBadgeUI('');
+            showToast("Connection lost during transfer.", "error");
+        } else {
+            showToast("Connection closed.", "info");
+        }
         console.log("Connection closed");
     });
 
     conn.on('error', (err) => {
         console.error("Connection error:", err);
+        wakeSendWaiters();
         showToast("Connection error encountered.", "error");
     });
 }
@@ -694,13 +1665,433 @@ tabBtns.forEach(btn => {
     });
 });
 
-// File Selection
-dropZone.addEventListener('click', () => fileInput.click());
+// File Selection, Folder Traversal & Selected Queue UI
+let appendNextFileSelection = false;
+let isBuildingZip = false;
+
+function resetDropZoneVisuals() {
+    const dropZoneIcon = dropZone.querySelector('.drop-icon');
+    const dropZoneText = dropZone.querySelector('p');
+    if (dropZoneIcon && dropZoneText) {
+        dropZoneIcon.setAttribute('data-lucide', 'file-plus');
+        dropZoneIcon.className = 'drop-icon';
+        dropZoneText.innerHTML = `Drag & Drop files, archives, or folders — or <span class="browse-link">Browse</span>`;
+        lucide.createIcons();
+    }
+}
+
+function renderSelectedFilesPanel() {
+    if (!selectedFilesPanel || !selectedFilesList) return;
+    if (!currentFiles || currentFiles.length === 0) {
+        selectedFilesPanel.classList.add('hidden');
+        resetDropZoneVisuals();
+        return;
+    }
+
+    const totalSize = currentFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+    const hasArchives = currentFiles.some(f => isArchiveFile(f.name));
+    const hasFolders = currentFiles.some(f => f._relativePath && f._relativePath.includes('/'));
+
+    if (selectedFilesCount) {
+        selectedFilesCount.textContent = `${currentFiles.length} ${currentFiles.length === 1 ? 'file' : 'files'} • ${formatBytes(totalSize)}`;
+    }
+
+    if (selectedTurboBadge) {
+        if (totalSize >= 1024 * 1024) {
+            const profile = getActiveProfile();
+            const lanes = totalSize >= 25 * 1024 * 1024 ? profile.maxLanes : Math.min(2, profile.maxLanes);
+            selectedTurboBadge.textContent = `${lanes}× Raw Turbo Ready`;
+            selectedTurboBadge.classList.remove('hidden');
+        } else if (hasArchives) {
+            selectedTurboBadge.textContent = 'Archive Ready';
+            selectedTurboBadge.classList.remove('hidden');
+        } else {
+            selectedTurboBadge.classList.add('hidden');
+        }
+    }
+
+    selectedFilesList.innerHTML = '';
+    currentFiles.forEach((file, idx) => {
+        const row = document.createElement('div');
+        row.className = 'selected-file-row';
+
+        const left = document.createElement('div');
+        left.className = 'selected-file-left';
+
+        const icon = document.createElement('i');
+        icon.setAttribute('data-lucide', getFileIcon(file.name));
+        left.appendChild(icon);
+
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'selected-file-name-col';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'selected-file-name';
+        const displayName = file._relativePath || file.name;
+        nameSpan.textContent = displayName;
+        nameSpan.title = displayName;
+        nameWrap.appendChild(nameSpan);
+
+        left.appendChild(nameWrap);
+
+        const right = document.createElement('div');
+        right.className = 'selected-file-right';
+
+        const archLabel = getArchiveLabel(file.name);
+        if (archLabel) {
+            const typeBadge = document.createElement('span');
+            typeBadge.className = 'file-type-pill archive-pill';
+            typeBadge.textContent = archLabel;
+            right.appendChild(typeBadge);
+        }
+        if ((file.size || 0) >= HEAVY_FILE_THRESHOLD) {
+            const heavyBadge = document.createElement('span');
+            heavyBadge.className = 'file-type-pill heavy-pill';
+            heavyBadge.textContent = 'HEAVY';
+            right.appendChild(heavyBadge);
+        }
+
+        const sizeSpan = document.createElement('span');
+        sizeSpan.className = 'selected-file-size';
+        sizeSpan.textContent = formatBytes(file.size || 0);
+        right.appendChild(sizeSpan);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'remove-queued-btn';
+        removeBtn.title = 'Remove file';
+        removeBtn.setAttribute('aria-label', `Remove ${file.name}`);
+        removeBtn.innerHTML = '&times;';
+        removeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            currentFiles.splice(idx, 1);
+            if (currentFiles.length === 0) {
+                renderSelectedFilesPanel();
+            } else {
+                updateSelectedSummaryUI();
+            }
+        });
+        right.appendChild(removeBtn);
+
+        row.appendChild(left);
+        row.appendChild(right);
+        selectedFilesList.appendChild(row);
+    });
+
+    if (bundleZipBtn) {
+        if (currentFiles.length > 1 || hasFolders) {
+            bundleZipBtn.classList.remove('hidden');
+        } else {
+            bundleZipBtn.classList.add('hidden');
+        }
+    }
+
+    if (sendReadyBtn) {
+        const hasTarget = Boolean((targetIdInput && targetIdInput.value.trim()) || (currentConn && currentConn.open));
+        if (hasTarget) {
+            sendReadyBtn.classList.remove('hidden');
+        } else {
+            sendReadyBtn.classList.add('hidden');
+        }
+    }
+
+    selectedFilesPanel.classList.remove('hidden');
+    lucide.createIcons();
+}
+
+function updateSelectedSummaryUI() {
+    if (!currentFiles || currentFiles.length === 0) {
+        renderSelectedFilesPanel();
+        return;
+    }
+    const totalSize = currentFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+    fileNameText.textContent = currentFiles.length > 1 ? `${currentFiles.length} Files Selected` : currentFiles[0].name;
+    fileNameText.title = currentFiles.length > 1 ? `${currentFiles.length} Files Selected` : currentFiles[0].name;
+    fileSizeText.textContent = formatBytes(totalSize);
+
+    const dropZoneIcon = dropZone.querySelector('.drop-icon');
+    const dropZoneText = dropZone.querySelector('p');
+    if (dropZoneIcon && dropZoneText) {
+        dropZoneIcon.setAttribute('data-lucide', 'check-circle-2');
+        dropZoneIcon.className = 'drop-icon success-pulse';
+        const fileLabel = currentFiles.length > 1 ? `${currentFiles.length} File(s)` : currentFiles[0].name;
+        dropZoneText.innerHTML = `Ready to send: <span class="gradient-text">${fileLabel}</span><br><small>${formatBytes(totalSize)}</small>`;
+    }
+    renderSelectedFilesPanel();
+}
+
+async function readDirectoryEntriesRecursive(entry, prefix = '') {
+    if (entry.isFile) {
+        return new Promise((resolve) => {
+            entry.file((file) => {
+                const rel = prefix ? `${prefix}/${file.name}` : file.name;
+                try {
+                    Object.defineProperty(file, '_relativePath', { value: rel, configurable: true });
+                } catch (e) {
+                    file._relativePath = rel;
+                }
+                resolve([file]);
+            }, () => resolve([]));
+        });
+    }
+    if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const allEntries = [];
+        const readNextBatch = () => new Promise((resolve) => {
+            reader.readEntries((entries) => {
+                if (!entries || entries.length === 0) {
+                    resolve();
+                } else {
+                    allEntries.push(...entries);
+                    readNextBatch().then(resolve);
+                }
+            }, () => resolve());
+        });
+        await readNextBatch();
+        const nestedPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const files = [];
+        for (const child of allEntries) {
+            const childFiles = await readDirectoryEntriesRecursive(child, nestedPrefix);
+            files.push(...childFiles);
+        }
+        return files;
+    }
+    return [];
+}
+
+async function extractDroppedFiles(dataTransfer) {
+    if (dataTransfer.items && dataTransfer.items.length > 0) {
+        const entries = [];
+        let hasDir = false;
+        for (let i = 0; i < dataTransfer.items.length; i++) {
+            const item = dataTransfer.items[i];
+            if (typeof item.webkitGetAsEntry === 'function') {
+                const entry = item.webkitGetAsEntry();
+                if (entry) {
+                    if (entry.isDirectory) hasDir = true;
+                    entries.push(entry);
+                }
+            }
+        }
+        if (hasDir && entries.length > 0) {
+            const collected = [];
+            for (const entry of entries) {
+                const files = await readDirectoryEntriesRecursive(entry, '');
+                collected.push(...files);
+            }
+            return collected;
+        }
+    }
+    return Array.from(dataTransfer.files || []);
+}
+
+function toDosTimeDate(ms) {
+    const d = ms ? new Date(ms) : new Date();
+    const year = Math.max(1980, d.getFullYear());
+    const dosTime = ((d.getHours() & 0x1F) << 11) | ((d.getMinutes() & 0x3F) << 5) | ((d.getSeconds() >> 1) & 0x1F);
+    const dosDate = (((year - 1980) & 0x7F) << 9) | (((d.getMonth() + 1) & 0x0F) << 5) | (d.getDate() & 0x1F);
+    return { dosTime, dosDate };
+}
+
+function writeUint64LE(view, byteOffset, value) {
+    const low = value >>> 0;
+    const high = Math.floor(value / 0x100000000) >>> 0;
+    view.setUint32(byteOffset, low, true);
+    view.setUint32(byteOffset + 4, high, true);
+}
+
+/**
+ * Build a PKZIP (ZIP64-capable) archive in STORE mode using zero-RAM-copy Blob composition.
+ * Streams 4 MB chunks only to compute IEEE CRC32, keeping memory usage under ~8 MB even for multi-GB folders.
+ */
+async function buildStreamingZipFile(files, archiveName = 'ShareWith_Archive.zip', onProgress = null) {
+    const encoder = new TextEncoder();
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    let processedBytes = 0;
+
+    const dataParts = [];
+    const centralDirParts = [];
+    const usedNames = new Set();
+    let currentOffset = 0;
+    let centralDirSize = 0;
+    let usedZip64 = false;
+
+    for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        let rawPath = (file._relativePath || file.name || `file_${idx}`).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (usedNames.has(rawPath)) {
+            const dot = rawPath.lastIndexOf('.');
+            const base = dot > 0 ? rawPath.slice(0, dot) : rawPath;
+            const ext = dot > 0 ? rawPath.slice(dot) : '';
+            let n = 1;
+            while (usedNames.has(`${base} (${n})${ext}`)) n++;
+            rawPath = `${base} (${n})${ext}`;
+        }
+        usedNames.add(rawPath);
+
+        const nameBytes = encoder.encode(rawPath);
+        const fileSize = file.size || 0;
+        const { dosTime, dosDate } = toDosTimeDate(file.lastModified);
+
+        // Stream CRC32 in 4 MB chunks without holding file data in RAM
+        let crc = 0xFFFFFFFF;
+        const crcBlockSize = 4 * 1024 * 1024;
+        for (let pos = 0; pos < fileSize; pos += crcBlockSize) {
+            const slice = file.slice(pos, Math.min(fileSize, pos + crcBlockSize));
+            const ab = await slice.arrayBuffer();
+            crc = crc32Update(crc, new Uint8Array(ab));
+            processedBytes += ab.byteLength;
+            if (onProgress) onProgress(processedBytes, totalBytes, rawPath);
+        }
+        if (fileSize === 0 && onProgress) {
+            onProgress(processedBytes, totalBytes, rawPath);
+        }
+        const finalCrc = crc32Finish(crc);
+
+        const needZip64Size = fileSize >= 0xFFFFFFFF;
+        const needZip64Offset = currentOffset >= 0xFFFFFFFF;
+        if (needZip64Size || needZip64Offset) usedZip64 = true;
+
+        // Local File Header (30 bytes + name + optional 20-byte ZIP64 extra)
+        const localExtraLen = needZip64Size ? 20 : 0;
+        const localHeader = new Uint8Array(30 + nameBytes.length + localExtraLen);
+        const lView = new DataView(localHeader.buffer);
+        lView.setUint32(0, 0x04034b50, true);
+        lView.setUint16(4, needZip64Size ? 45 : 20, true);
+        lView.setUint16(6, 0x0800, true); // UTF-8 filename flag
+        lView.setUint16(8, 0, true);      // STORE (0) for instant zero-CPU multi-GB packaging
+        lView.setUint16(10, dosTime, true);
+        lView.setUint16(12, dosDate, true);
+        lView.setUint32(14, finalCrc, true);
+        lView.setUint32(18, needZip64Size ? 0xFFFFFFFF : fileSize, true);
+        lView.setUint32(22, needZip64Size ? 0xFFFFFFFF : fileSize, true);
+        lView.setUint16(26, nameBytes.length, true);
+        lView.setUint16(28, localExtraLen, true);
+        localHeader.set(nameBytes, 30);
+        if (needZip64Size) {
+            const extraOff = 30 + nameBytes.length;
+            lView.setUint16(extraOff, 0x0001, true);
+            lView.setUint16(extraOff + 2, 16, true);
+            writeUint64LE(lView, extraOff + 4, fileSize);
+            writeUint64LE(lView, extraOff + 12, fileSize);
+        }
+
+        const localOffset = currentOffset;
+        dataParts.push(localHeader, file);
+        currentOffset += localHeader.byteLength + fileSize;
+
+        // Central Directory Header (46 bytes + name + optional ZIP64 extra)
+        let cdExtraPayloadLen = 0;
+        if (needZip64Size) cdExtraPayloadLen += 16;
+        if (needZip64Offset) cdExtraPayloadLen += 8;
+        const cdExtraLen = cdExtraPayloadLen > 0 ? (4 + cdExtraPayloadLen) : 0;
+
+        const cdHeader = new Uint8Array(46 + nameBytes.length + cdExtraLen);
+        const cView = new DataView(cdHeader.buffer);
+        cView.setUint32(0, 0x02014b50, true);
+        cView.setUint16(4, (needZip64Size || needZip64Offset) ? 45 : 20, true);
+        cView.setUint16(6, (needZip64Size || needZip64Offset) ? 45 : 20, true);
+        cView.setUint16(8, 0x0800, true);
+        cView.setUint16(10, 0, true);
+        cView.setUint16(12, dosTime, true);
+        cView.setUint16(14, dosDate, true);
+        cView.setUint32(16, finalCrc, true);
+        cView.setUint32(20, needZip64Size ? 0xFFFFFFFF : fileSize, true);
+        cView.setUint32(24, needZip64Size ? 0xFFFFFFFF : fileSize, true);
+        cView.setUint16(28, nameBytes.length, true);
+        cView.setUint16(30, cdExtraLen, true);
+        cView.setUint16(32, 0, true);
+        cView.setUint16(34, 0, true);
+        cView.setUint16(36, 0, true);
+        cView.setUint32(38, 0, true);
+        cView.setUint32(42, needZip64Offset ? 0xFFFFFFFF : localOffset, true);
+        cdHeader.set(nameBytes, 46);
+        if (cdExtraLen > 0) {
+            let p = 46 + nameBytes.length;
+            cView.setUint16(p, 0x0001, true);
+            cView.setUint16(p + 2, cdExtraPayloadLen, true);
+            p += 4;
+            if (needZip64Size) {
+                writeUint64LE(cView, p, fileSize);
+                writeUint64LE(cView, p + 8, fileSize);
+                p += 16;
+            }
+            if (needZip64Offset) {
+                writeUint64LE(cView, p, localOffset);
+            }
+        }
+
+        centralDirParts.push(cdHeader);
+        centralDirSize += cdHeader.byteLength;
+    }
+
+    const centralDirOffset = currentOffset;
+    const entryCount = files.length;
+    const needZip64Eocd = usedZip64 || entryCount >= 0xFFFF || centralDirSize >= 0xFFFFFFFF || centralDirOffset >= 0xFFFFFFFF;
+
+    const tailParts = [];
+    if (needZip64Eocd) {
+        const zip64Eocd = new Uint8Array(56);
+        const zView = new DataView(zip64Eocd.buffer);
+        zView.setUint32(0, 0x06064b50, true);
+        writeUint64LE(zView, 4, 44);
+        zView.setUint16(12, 45, true);
+        zView.setUint16(14, 45, true);
+        zView.setUint32(16, 0, true);
+        zView.setUint32(20, 0, true);
+        writeUint64LE(zView, 24, entryCount);
+        writeUint64LE(zView, 32, entryCount);
+        writeUint64LE(zView, 40, centralDirSize);
+        writeUint64LE(zView, 48, centralDirOffset);
+
+        const zip64Locator = new Uint8Array(20);
+        const locView = new DataView(zip64Locator.buffer);
+        locView.setUint32(0, 0x07064b50, true);
+        locView.setUint32(4, 0, true);
+        writeUint64LE(locView, 8, centralDirOffset + centralDirSize);
+        locView.setUint32(16, 1, true);
+
+        tailParts.push(zip64Eocd, zip64Locator);
+    }
+
+    const eocd = new Uint8Array(22);
+    const eView = new DataView(eocd.buffer);
+    eView.setUint32(0, 0x06054b50, true);
+    eView.setUint16(4, 0, true);
+    eView.setUint16(6, 0, true);
+    eView.setUint16(8, entryCount >= 0xFFFF ? 0xFFFF : entryCount, true);
+    eView.setUint16(10, entryCount >= 0xFFFF ? 0xFFFF : entryCount, true);
+    eView.setUint32(12, centralDirSize >= 0xFFFFFFFF ? 0xFFFFFFFF : centralDirSize, true);
+    eView.setUint32(16, centralDirOffset >= 0xFFFFFFFF ? 0xFFFFFFFF : centralDirOffset, true);
+    eView.setUint16(20, 0, true);
+    tailParts.push(eocd);
+
+    const finalParts = [...dataParts, ...centralDirParts, ...tailParts];
+    if (typeof File === 'function') {
+        return new File(finalParts, archiveName, { type: 'application/zip', lastModified: Date.now() });
+    }
+    const blob = new Blob(finalParts, { type: 'application/zip' });
+    blob.name = archiveName;
+    return blob;
+}
+
+dropZone.addEventListener('click', () => {
+    appendNextFileSelection = false;
+    fileInput.click();
+});
 
 fileInput.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
-        prepareToSendBatch(Array.from(e.target.files));
+        const picked = Array.from(e.target.files);
+        if (appendNextFileSelection && currentFiles.length > 0) {
+            appendNextFileSelection = false;
+            prepareToSendBatch([...currentFiles, ...picked], { skipAutoSend: true });
+        } else {
+            prepareToSendBatch(picked);
+        }
     }
+    appendNextFileSelection = false;
+    fileInput.value = '';
 });
 
 dropZone.addEventListener('dragover', (e) => {
@@ -710,17 +2101,85 @@ dropZone.addEventListener('dragover', (e) => {
 
 dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
 
-dropZone.addEventListener('drop', (e) => {
+dropZone.addEventListener('drop', async (e) => {
     e.preventDefault();
     dropZone.classList.remove('dragover');
-    if (e.dataTransfer.files.length > 0) {
-        prepareToSendBatch(Array.from(e.dataTransfer.files));
+    const files = await extractDroppedFiles(e.dataTransfer);
+    if (files.length > 0) {
+        prepareToSendBatch(files);
     }
 });
 
-function prepareToSendBatch(files) {
+if (addMoreFilesBtn) {
+    addMoreFilesBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        appendNextFileSelection = true;
+        fileInput.click();
+    });
+}
+
+if (clearFilesBtn) {
+    clearFilesBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        currentFiles = [];
+        renderSelectedFilesPanel();
+        showToast('Selection cleared.');
+    });
+}
+
+if (sendReadyBtn) {
+    sendReadyBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (currentFiles.length === 0) return;
+        const targetId = targetIdInput.value.trim().toUpperCase();
+        if (currentConn && currentConn.open) {
+            sendMetadataBatch(currentConn);
+        } else if (targetId) {
+            initiateSend(targetId);
+        } else {
+            showToast('Enter Receiver ID or share your ID/QR to connect.', 'info');
+        }
+    });
+}
+
+if (bundleZipBtn) {
+    bundleZipBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (isBuildingZip || currentFiles.length === 0) return;
+        isBuildingZip = true;
+        bundleZipBtn.disabled = true;
+        if (zipBuildProgress) zipBuildProgress.classList.remove('hidden');
+        if (zipBuildFill) zipBuildFill.style.width = '0%';
+        if (zipBuildStatus) zipBuildStatus.textContent = 'Packaging files into .zip...';
+
+        try {
+            const firstRel = currentFiles[0]._relativePath;
+            const folderRoot = firstRel && firstRel.includes('/') ? firstRel.split('/')[0] : '';
+            const zipName = folderRoot ? `${folderRoot}.zip` : `ShareWith_Bundle_${Date.now().toString(36).toUpperCase()}.zip`;
+
+            const zipFile = await buildStreamingZipFile(currentFiles, zipName, (done, total, entryName) => {
+                const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+                if (zipBuildFill) zipBuildFill.style.width = `${pct}%`;
+                if (zipBuildStatus) zipBuildStatus.textContent = `Packing ${entryName} (${pct}%)`;
+            });
+
+            currentFiles = [zipFile];
+            updateSelectedSummaryUI();
+            showToast(`Packed ${zipFile.name} (${formatBytes(zipFile.size)}) ready to send fast!`);
+        } catch (err) {
+            console.error('ZIP packaging failed:', err);
+            showToast('Could not package ZIP archive.', 'error');
+        } finally {
+            isBuildingZip = false;
+            bundleZipBtn.disabled = false;
+            if (zipBuildProgress) zipBuildProgress.classList.add('hidden');
+        }
+    });
+}
+
+function prepareToSendBatch(files, options = {}) {
     currentFiles = files;
-    const totalSize = files.reduce((acc, f) => acc + f.size, 0);
+    const totalSize = files.reduce((acc, f) => acc + (f.size || 0), 0);
     
     fileNameText.textContent = files.length > 1 ? `${files.length} Files Selected` : files[0].name;
     fileNameText.title = files.length > 1 ? `${files.length} Files Selected` : files[0].name;
@@ -731,21 +2190,18 @@ function prepareToSendBatch(files) {
         lucide.createIcons();
     }
     
-    // Switch UI to show files are selected
-    const dropZoneIcon = dropZone.querySelector('.drop-icon');
-    const dropZoneText = dropZone.querySelector('p');
-    
-    if (dropZoneIcon && dropZoneText) {
-        dropZoneIcon.setAttribute('data-lucide', 'check-circle-2');
-        dropZoneIcon.className = 'drop-icon success-pulse';
-        const fileLabel = files.length > 1 ? `${files.length} Document(s)` : files[0].name;
-        dropZoneText.innerHTML = `Ready to send: <span class="gradient-text">${fileLabel}</span><br><small>${formatBytes(totalSize)}</small>`;
-        lucide.createIcons();
+    updateSelectedSummaryUI();
+
+    if (options.skipAutoSend) {
+        showToast(`${files.length} file(s) ready (${formatBytes(totalSize)}).`);
+        return;
     }
 
     const targetId = targetIdInput.value.trim().toUpperCase();
     if (targetId) {
         initiateSend(targetId);
+    } else if (currentConn && currentConn.open) {
+        sendMetadataBatch(currentConn);
     } else {
         showToast("Files ready. Share your ID or scan the QR code to connect.");
     }
@@ -754,6 +2210,7 @@ function prepareToSendBatch(files) {
 function initiateSend(targetId) {
     if (!peer) return;
     isTransferAborted = false;
+    closeFastLanes();
     
     transferZone.classList.remove('hidden');
     radarContainer.classList.remove('hidden');
@@ -788,6 +2245,7 @@ function initiateSend(targetId) {
 function initiateReceive(targetId) {
     if (!peer) return;
     isTransferAborted = false;
+    closeFastLanes();
 
     transferZone.classList.remove('hidden');
     radarContainer.classList.remove('hidden');
@@ -819,23 +2277,180 @@ function initiateReceive(targetId) {
     });
 }
 
+function waitForCapacitySignal(dcs = [], lowWater = BUFFER_LOW_WATER) {
+    return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const boundDcs = [];
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            senderFlowState.waiters.delete(finish);
+            if (timer) clearTimeout(timer);
+            for (const dc of boundDcs) {
+                try { dc.onbufferedamountlow = null; } catch (e) {}
+            }
+            resolve();
+        };
+        senderFlowState.waiters.add(finish);
+
+        for (const dc of dcs) {
+            if (dc && typeof dc.bufferedAmount === 'number') {
+                try {
+                    dc.bufferedAmountLowThreshold = lowWater;
+                    dc.onbufferedamountlow = () => finish();
+                    boundDcs.push(dc);
+                } catch (e) {}
+            }
+        }
+        timer = setTimeout(finish, 20);
+    });
+}
+
+async function waitForInitialFastLanes(maxWaitMs = 350) {
+    if (fastLanes.length === 0 || fastLanes.some(l => l.open)) return;
+    const deadline = performance.now() + maxWaitMs;
+    while (!isTransferAborted && !fastLanes.some(l => l.open) && fastLanes.some(l => !l.closed)) {
+        const left = deadline - performance.now();
+        if (left <= 0) break;
+        await new Promise((resolve) => {
+            let done = false;
+            const wake = () => {
+                if (done) return;
+                done = true;
+                senderFlowState.waiters.delete(wake);
+                clearTimeout(t);
+                resolve();
+            };
+            senderFlowState.waiters.add(wake);
+            const t = setTimeout(wake, Math.min(40, left));
+        });
+    }
+}
+
+async function acquireReadySendLane(fileIndex, sentForFile, profile) {
+    while (!isTransferAborted) {
+        if (!currentConn || !currentConn.open) return null;
+
+        // Window backpressure against receiver disk flush when sw-v2 receiver is active
+        if (receiverCapabilities.supportsWindowAck) {
+            const acked = senderFlowState.ackedBytesByFile.get(fileIndex) || 0;
+            if ((sentForFile - acked) >= profile.inFlightLimit) {
+                await waitForCapacitySignal([], profile.lowWater);
+                continue;
+            }
+        }
+
+        const openRawLanes = fastLanes.filter(l => l.open && !l.closed && l.conn && l.conn.open);
+        if (openRawLanes.length > 0) {
+            let bestLane = null;
+            let bestBuf = Infinity;
+            const dcs = [];
+            for (const lane of openRawLanes) {
+                const dc = lane.dc || lane.conn.dataChannel;
+                if (dc) dcs.push(dc);
+                const buf = dc && typeof dc.bufferedAmount === 'number' ? dc.bufferedAmount : 0;
+                if (buf < profile.highWater && buf < bestBuf) {
+                    bestBuf = buf;
+                    bestLane = lane;
+                }
+            }
+            if (bestLane) {
+                return {
+                    kind: 'raw',
+                    conn: bestLane.conn,
+                    dc: bestLane.dc || bestLane.conn.dataChannel,
+                    maxChunk: getOptimalChunkSize(bestLane.conn, true, profile.maxChunkSize),
+                    activeLaneCount: openRawLanes.length
+                };
+            }
+            await waitForCapacitySignal(dcs, profile.lowWater);
+            continue;
+        }
+
+        // Control channel fallback (also handles synchronous/mocked unit test connections)
+        const dc = currentConn.dataChannel;
+        const buf = dc && typeof dc.bufferedAmount === 'number' ? dc.bufferedAmount : 0;
+        if (!dc || buf < profile.highWater) {
+            return {
+                kind: 'control',
+                conn: currentConn,
+                dc: dc || null,
+                maxChunk: getOptimalChunkSize(currentConn, false, profile.maxChunkSize),
+                activeLaneCount: 0
+            };
+        }
+        await waitForCapacitySignal([dc], profile.lowWater);
+    }
+    return null;
+}
+
+async function drainActiveLaneBuffers(maxWaitMs = 5000) {
+    const deadline = performance.now() + maxWaitMs;
+    while (!isTransferAborted && currentConn && currentConn.open && performance.now() < deadline) {
+        const dcs = [];
+        let maxBuf = 0;
+        for (const lane of fastLanes) {
+            if (lane.open && !lane.closed && lane.conn && lane.conn.open) {
+                const dc = lane.dc || lane.conn.dataChannel;
+                if (dc && typeof dc.bufferedAmount === 'number') {
+                    dcs.push(dc);
+                    if (dc.bufferedAmount > maxBuf) maxBuf = dc.bufferedAmount;
+                }
+            }
+        }
+        if (currentConn.dataChannel && typeof currentConn.dataChannel.bufferedAmount === 'number') {
+            dcs.push(currentConn.dataChannel);
+            if (currentConn.dataChannel.bufferedAmount > maxBuf) maxBuf = currentConn.dataChannel.bufferedAmount;
+        }
+        if (maxBuf === 0) break;
+        await waitForCapacitySignal(dcs, 0);
+    }
+}
+
+async function waitForFileVerified(fileIndex, maxWaitMs = 30000) {
+    if (!receiverCapabilities.swV2) return;
+    const deadline = performance.now() + maxWaitMs;
+    while (!isTransferAborted && currentConn && currentConn.open && !senderFlowState.verifiedFiles.has(fileIndex)) {
+        if (performance.now() >= deadline) break;
+        await waitForCapacitySignal([], 0);
+    }
+}
+
 async function sendFileDataBatch() {
     isTransferAborted = false;
+    senderFlowState.ackedBytesByFile.clear();
+    senderFlowState.verifiedFiles.clear();
+    senderFlowState.batchComplete = false;
+
     transferZone.classList.remove('hidden');
     radarContainer.classList.add('hidden');
     transferInfo.classList.remove('hidden');
 
-    const totalBatchSize = currentFiles.reduce((acc, f) => acc + f.size, 0);
+    const profile = getActiveProfile();
+    const totalBatchSize = currentFiles.reduce((acc, f) => acc + (f.size || 0), 0);
     startMetrics('send', totalBatchSize, currentFiles[0]?.size || 0);
 
-    if (transferBadgeText) transferBadgeText.textContent = "📤 Sending Document";
-    if (progressStatusLabel) progressStatusLabel.textContent = "High-Speed P2P Streaming...";
+    // If receiver initiated connection or fast lanes aren't started yet, launch them for >= 1 MB transfers
+    if (receiverCapabilities.supportsRawLanes && totalBatchSize >= 1024 * 1024 && profile.maxLanes > 1) {
+        if (fastLanes.length === 0 && currentConn && currentConn.peer) {
+            const desiredLanes = totalBatchSize >= 25 * 1024 * 1024 ? profile.maxLanes : Math.min(2, profile.maxLanes);
+            openFastLanes(currentConn.peer, transferSessionId || generateSessionId(), desiredLanes);
+        }
+        await waitForInitialFastLanes(350);
+    }
+
+    const hasArchive = currentFiles.some(f => isArchiveFile(f.name));
+    if (transferBadgeText) transferBadgeText.textContent = hasArchive ? "📤 Sending Archive" : "📤 Sending File";
+    if (progressStatusLabel) progressStatusLabel.textContent = "Turbo Multi-Lane P2P Streaming...";
 
     if (currentFiles.length > 1) {
         overallProgressContainer.classList.remove('hidden');
     } else {
         overallProgressContainer.classList.add('hidden');
     }
+
+    let lastDisplayedLanes = -1;
 
     for (let i = 0; i < currentFiles.length; i++) {
         if (isTransferAborted) break;
@@ -847,6 +2462,16 @@ async function sendFileDataBatch() {
         fileNameText.textContent = file.name;
         fileNameText.title = file.name;
         fileSizeText.textContent = formatBytes(file.size);
+
+        const extBadge = getArchiveLabel(file.name);
+        if (fileFormatBadge) {
+            if (extBadge) {
+                fileFormatBadge.textContent = extBadge;
+                fileFormatBadge.classList.remove('hidden');
+            } else {
+                fileFormatBadge.classList.add('hidden');
+            }
+        }
 
         if (batchCountBadge) {
             if (currentFiles.length > 1) {
@@ -862,11 +2487,13 @@ async function sendFileDataBatch() {
             lucide.createIcons();
         }
 
+        const noun = isArchiveFile(file.name) ? 'Archive' : 'File';
         transferTitle.textContent = currentFiles.length > 1
-            ? `Sending Document (${i + 1}/${currentFiles.length})`
-            : `Sending Document...`;
+            ? `Sending ${noun} (${i + 1}/${currentFiles.length})`
+            : `Sending ${noun}...`;
 
         const totalChunks = Math.ceil(file.size / CHUNK_SIZE) || 1;
+        const mimeType = resolveFileMimeType(file);
 
         // Send stream-start
         currentConn.send({
@@ -874,83 +2501,113 @@ async function sendFileDataBatch() {
             index: i,
             name: file.name,
             size: file.size,
-            mimeType: file.type || 'application/octet-stream',
-            totalChunks: totalChunks
+            mimeType: mimeType,
+            totalChunks: totalChunks,
+            checksumMode: 'crc32'
         });
 
-        // Fast chunk streaming directly from File slice
+        // Double-buffered 4-8 MB read-ahead block reader + multi-lane zero-copy dispatch
+        const readBlockSize = file.size >= 256 * 1024 * 1024 ? profile.heavyReadBlockSize : profile.readBlockSize;
+        const prefetchBlock = (startOffset) => ({
+            start: startOffset,
+            promise: file.slice(startOffset, Math.min(file.size, startOffset + readBlockSize)).arrayBuffer()
+        });
+
         let offset = 0;
+        let sentForFile = 0;
         let chunkIndex = 0;
+        let crc = 0xFFFFFFFF;
+        let currentBlockReq = file.size > 0 ? prefetchBlock(0) : null;
 
-        while (offset < file.size && !isTransferAborted) {
-            const slice = file.slice(offset, offset + CHUNK_SIZE);
-            const buffer = await slice.arrayBuffer();
+        while (currentBlockReq && offset < file.size && !isTransferAborted) {
+            const blockBuffer = await currentBlockReq.promise;
+            const nextBlockStart = currentBlockReq.start + blockBuffer.byteLength;
+            currentBlockReq = nextBlockStart < file.size ? prefetchBlock(nextBlockStart) : null;
 
-            // WebRTC dataChannel backpressure management
-            const dc = currentConn.dataChannel;
-            if (dc && dc.bufferedAmount > BUFFER_HIGH_WATER) {
-                await new Promise(resolve => {
-                    const checkBuffer = () => {
-                        if (!dc || dc.readyState !== 'open' || isTransferAborted) {
-                            resolve();
-                            return;
-                        }
-                        if (dc.bufferedAmount <= BUFFER_LOW_WATER) {
-                            resolve();
-                        } else {
-                            setTimeout(checkBuffer, 10);
-                        }
-                    };
-                    if ('onbufferedamountlow' in dc) {
-                        dc.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
-                        dc.onbufferedamountlow = () => {
-                            dc.onbufferedamountlow = null;
-                            resolve();
-                        };
-                    } else {
-                        setTimeout(checkBuffer, 10);
-                    }
-                });
+            const blockBytes = new Uint8Array(blockBuffer);
+            let blockPos = 0;
+
+            while (blockPos < blockBytes.byteLength && !isTransferAborted) {
+                const lane = await acquireReadySendLane(i, sentForFile, profile);
+                if (!lane || isTransferAborted) break;
+
+                if (lane.activeLaneCount !== lastDisplayedLanes) {
+                    lastDisplayedLanes = lane.activeLaneCount;
+                    updateChannelBadgeUI(lane.activeLaneCount > 0 ? `${lane.activeLaneCount}× Raw Turbo` : 'Standard P2P');
+                }
+
+                const chunkLen = Math.min(lane.maxChunk, blockBytes.byteLength - blockPos);
+                const payloadView = blockBytes.subarray(blockPos, blockPos + chunkLen);
+                crc = crc32Update(crc, payloadView);
+
+                if (lane.kind === 'raw') {
+                    const frameBuf = encodeBinaryChunkFrame(i, chunkIndex, offset, payloadView);
+                    lane.conn.send(frameBuf);
+                } else {
+                    const exactSlice = blockBuffer.slice(blockPos, blockPos + chunkLen);
+                    lane.conn.send({
+                        type: 'stream-chunk',
+                        index: i,
+                        chunkIndex: chunkIndex,
+                        offset: offset,
+                        data: exactSlice
+                    });
+                }
+
+                blockPos += chunkLen;
+                offset += chunkLen;
+                sentForFile += chunkLen;
+                chunkIndex++;
+                recordProgressBytes(chunkLen);
             }
-
-            if (isTransferAborted) break;
-
-            currentConn.send({
-                type: 'stream-chunk',
-                index: i,
-                chunkIndex: chunkIndex,
-                data: buffer
-            });
-
-            offset += buffer.byteLength;
-            chunkIndex++;
-            recordProgressBytes(buffer.byteLength);
         }
 
         if (isTransferAborted) break;
 
-        // Send stream-end
+        await drainActiveLaneBuffers();
+        if (isTransferAborted) break;
+
+        const finalChecksum = crc32Finish(crc);
         currentConn.send({
             type: 'stream-end',
             index: i,
-            name: file.name
+            name: file.name,
+            size: file.size,
+            checksum: finalChecksum,
+            checksumMode: 'crc32'
         });
+
+        await waitForFileVerified(i);
     }
 
     if (!isTransferAborted) {
+        metrics.active = false;
+        scheduleMetricsUI(true);
         const totalDurationSec = Math.max(0.1, (performance.now() - metrics.startTime) / 1000);
         const avgSpeed = metrics.transferredTotalBytes / totalDurationSec;
+        const verifiedAll = receiverCapabilities.swV2 &&
+            currentFiles.every((_, idx) => {
+                const v = senderFlowState.verifiedFiles.get(idx);
+                return !v || v.ok;
+            });
+
+        closeFastLanes();
 
         setTimeout(() => {
             showSuccess(
-                `${currentFiles.length} Document(s) sent successfully!`, 
+                `${currentFiles.length} ${hasArchive ? 'Archive' : 'File'}(s) sent successfully!`, 
                 false, 
                 metrics.transferredTotalBytes, 
                 avgSpeed, 
-                totalDurationSec
+                totalDurationSec,
+                verifiedAll
             );
             transferZone.classList.add('hidden');
-        }, 400);
+            updateChannelBadgeUI('');
+        }, 350);
+    } else {
+        closeFastLanes();
+        updateChannelBadgeUI('');
     }
 }
 
@@ -960,7 +2617,7 @@ function updateProgress(val) {
 }
 
 // Receiver actions
-acceptBtn.addEventListener('click', () => {
+function startReceivingAcceptedBatch() {
     incomingModal.classList.add('hidden');
     transferZone.classList.remove('hidden');
     radarContainer.classList.add('hidden');
@@ -969,20 +2626,73 @@ acceptBtn.addEventListener('click', () => {
     const totalBatchSize = incomingFiles.reduce((acc, f) => acc + (f.size || 0), 0);
     startMetrics('receive', totalBatchSize, incomingFiles[0]?.size || 0);
 
-    if (transferBadgeText) transferBadgeText.textContent = "📥 Downloading Document";
+    const hasArchive = incomingFiles.some(f => f.isArchive || isArchiveFile(f.name));
+    const noun = hasArchive ? 'Archive' : 'File';
+    if (transferBadgeText) transferBadgeText.textContent = `📥 Downloading ${noun}`;
     transferTitle.textContent = incomingFiles.length > 1 
-        ? `Downloading Document (1/${incomingFiles.length})...`
-        : `Downloading Document...`;
-    if (progressStatusLabel) progressStatusLabel.textContent = "Requesting stream from sender...";
+        ? `Downloading ${noun} (1/${incomingFiles.length})...`
+        : `Downloading ${noun}...`;
+    if (progressStatusLabel) progressStatusLabel.textContent = "Requesting high-speed stream from sender...";
 
     receivedBlobs = [];
+    activePipelines.clear();
+    earlyChunkQueue.clear();
     if (currentConn && currentConn.open) {
-        currentConn.send({ type: 'accept' });
+        currentConn.send({
+            type: 'accept',
+            protocol: 'sw-v2',
+            sessionId: incomingSessionId,
+            supportsRawLanes: true,
+            supportsWindowAck: true
+        });
     }
+}
+
+acceptBtn.addEventListener('click', () => {
+    preopenedDirectSave = null;
+    startReceivingAcceptedBatch();
 });
+
+if (acceptDirectBtn) {
+    acceptDirectBtn.addEventListener('click', async () => {
+        if (!('showSaveFilePicker' in window) || incomingFiles.length !== 1) {
+            preopenedDirectSave = null;
+            startReceivingAcceptedBatch();
+            return;
+        }
+        const firstFile = incomingFiles[0];
+        const ext = getFileExtension(firstFile.name);
+        const pickerOpts = { suggestedName: firstFile.name };
+        if (ext && ARCHIVE_MIME_MAP[ext]) {
+            pickerOpts.types = [{
+                description: `${ext.toUpperCase()} Archive`,
+                accept: { [ARCHIVE_MIME_MAP[ext]]: ['.' + ext] }
+            }];
+        }
+        try {
+            const fileHandle = await window.showSaveFilePicker(pickerOpts);
+            const writable = await fileHandle.createWritable();
+            preopenedDirectSave = {
+                fileIndex: 0,
+                fileHandle,
+                writable,
+                name: fileHandle.name || firstFile.name
+            };
+            startReceivingAcceptedBatch();
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                return; // User cancelled save picker; keep modal open
+            }
+            console.warn('Direct disk picker unavailable, falling back to OPFS/stream:', err);
+            preopenedDirectSave = null;
+            startReceivingAcceptedBatch();
+        }
+    });
+}
 
 declineBtn.addEventListener('click', () => {
     incomingModal.classList.add('hidden');
+    preopenedDirectSave = null;
     if (currentConn && currentConn.open) {
         currentConn.send({ type: 'decline' });
     }
@@ -1065,11 +2775,24 @@ function formatBytes(bytes, decimals = 2) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
-function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, durationSec = 0) {
+function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, durationSec = 0, verified = false) {
     successMsgText.textContent = msg;
 
+    if (integrityVerifiedBadge) {
+        if (verified) {
+            integrityVerifiedBadge.classList.remove('hidden');
+        } else {
+            integrityVerifiedBadge.classList.add('hidden');
+        }
+    }
+
     if (showDownload && receivedBlobs.length > 0) {
-        downloadAgainBtn.classList.remove('hidden');
+        const hasDownloadableBlobs = receivedBlobs.some(item => Boolean(item.blob));
+        if (hasDownloadableBlobs) {
+            downloadAgainBtn.classList.remove('hidden');
+        } else {
+            downloadAgainBtn.classList.add('hidden');
+        }
 
         if (savedFilesList) {
             savedFilesList.innerHTML = '';
@@ -1095,6 +2818,14 @@ function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, du
 
                 const right = document.createElement('div');
                 right.className = 'saved-file-meta-right';
+
+                if (item.verified) {
+                    const vBadge = document.createElement('span');
+                    vBadge.className = 'saved-file-badge verified-badge';
+                    vBadge.textContent = 'CRC32 ✓';
+                    vBadge.title = 'Byte-exact CRC32 integrity verified';
+                    right.appendChild(vBadge);
+                }
 
                 if (item.wasRenamed) {
                     const badge = document.createElement('span');
@@ -1138,14 +2869,8 @@ function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, du
 
 downloadAgainBtn.addEventListener('click', () => {
     receivedBlobs.forEach(item => {
-        const url = URL.createObjectURL(item.blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = item.name;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        if (!item.blob) return;
+        triggerBrowserDownload(item.blob, item.name);
     });
 });
 
@@ -1155,6 +2880,11 @@ closeSuccessBtn.addEventListener('click', () => {
         savedFilesList.innerHTML = '';
         savedFilesList.classList.add('hidden');
     }
+    receivedBlobs.forEach(item => {
+        if (item.opfsFileName) {
+            scheduleOpfsFileRemoval(item.opfsFileName, 120000);
+        }
+    });
     receivedBlobs = []; // Clear blobs after closing
 });
 
@@ -1165,6 +2895,11 @@ document.getElementById('copyIdBtn').addEventListener('click', () => {
 });
 
 // Manual Connect Button
+if (targetIdInput) {
+    targetIdInput.addEventListener('input', () => {
+        if (currentFiles.length > 0) renderSelectedFilesPanel();
+    });
+}
 connectBtn.addEventListener('click', () => {
     const targetId = targetIdInput.value.trim().toUpperCase();
     if (!targetId) {
@@ -1186,6 +2921,9 @@ connectBtn.addEventListener('click', () => {
 cancelTransferBtn.addEventListener('click', () => {
     isTransferAborted = true;
     metrics.active = false;
+    wakeSendWaiters();
+    closeFastLanes();
+    abortActivePipelines();
     if (currentConn && currentConn.open) {
         try {
             currentConn.send({ type: 'cancel' });
@@ -1194,17 +2932,31 @@ cancelTransferBtn.addEventListener('click', () => {
     }
     transferZone.classList.add('hidden');
     if (radarContainer) radarContainer.classList.add('hidden');
+    updateChannelBadgeUI('');
     scanning = false;
     showToast("Transfer Aborted", "error");
 });
 
-// Method Switching Simulation
+function setActiveTransferMode(targetMethod) {
+    activeTransferMode = TRANSFER_PROFILES[targetMethod] ? targetMethod : 'Smart Connect';
+    methodIcons.forEach(icon => {
+        if (icon.dataset.method === activeTransferMode) {
+            icon.classList.add('active');
+        } else {
+            icon.classList.remove('active');
+        }
+    });
+    if (methodLabel) {
+        methodLabel.textContent = `Optimizing for ${activeTransferMode}...`;
+    }
+    renderSelectedFilesPanel();
+    showToast(`Switched to ${activeTransferMode} mode`);
+}
+
+// Method Switching (applies real transfer profile settings)
 methodIcons.forEach(icon => {
     icon.addEventListener('click', () => {
-        methodIcons.forEach(i => i.classList.remove('active'));
-        icon.classList.add('active');
-        methodLabel.textContent = `Optimizing for ${icon.dataset.method}...`;
-        showToast(`Switched to ${icon.dataset.method} mode`);
+        setActiveTransferMode(icon.dataset.method);
     });
 });
 
@@ -1301,15 +3053,7 @@ document.querySelectorAll('.option-select-btn').forEach(btn => {
         e.stopPropagation();
         const targetMethod = btn.getAttribute('data-method-target');
         if (targetMethod) {
-            methodIcons.forEach(icon => {
-                if (icon.dataset.method === targetMethod) {
-                    icon.classList.add('active');
-                } else {
-                    icon.classList.remove('active');
-                }
-            });
-            methodLabel.textContent = `Optimizing for ${targetMethod}...`;
-            showToast(`Switched to ${targetMethod} mode`);
+            setActiveTransferMode(targetMethod);
             syncActiveGuideMethod();
         }
     });
@@ -1320,15 +3064,7 @@ document.querySelectorAll('.help-option-card').forEach(card => {
     card.addEventListener('click', () => {
         const targetMethod = card.getAttribute('data-guide-method');
         if (targetMethod) {
-            methodIcons.forEach(icon => {
-                if (icon.dataset.method === targetMethod) {
-                    icon.classList.add('active');
-                } else {
-                    icon.classList.remove('active');
-                }
-            });
-            methodLabel.textContent = `Optimizing for ${targetMethod}...`;
-            showToast(`Switched to ${targetMethod} mode`);
+            setActiveTransferMode(targetMethod);
             syncActiveGuideMethod();
         }
     });
@@ -1453,9 +3189,21 @@ checkFirstTimeWelcome();
 if (typeof window !== 'undefined') {
     window.ShareWith = {
         getFileIcon,
+        isArchiveFile,
+        getArchiveLabel,
+        resolveFileMimeType,
         formatBytes,
         formatSpeed,
         formatEta,
+        crc32Update,
+        crc32Finish,
+        crc32Compute,
+        encodeBinaryChunkFrame,
+        decodeBinaryChunkFrame,
+        buildStreamingZipFile,
+        getOptimalChunkSize,
+        getActiveProfile,
+        setActiveTransferMode,
         getDownloadedFilesHistory,
         recordDownloadedFileName,
         isFileNameTaken,
@@ -1468,13 +3216,18 @@ if (typeof window !== 'undefined') {
         setTheme,
         updateThemeUI,
         handleConnection,
+        registerIncomingFastLane,
+        sendMetadataBatch,
+        sendFileDataBatch,
         showToast,
         showSuccess,
         initPeer,
         refreshConnection,
+        cleanupStaleOpfsFiles,
         CHUNK_SIZE,
         BUFFER_HIGH_WATER,
         BUFFER_LOW_WATER,
+        DISK_STREAM_THRESHOLD,
         FIRST_TIME_WELCOME_KEY,
         isFirstTimeUser,
         showWelcomeNotification,
@@ -1490,9 +3243,13 @@ if (typeof window !== 'undefined') {
         getIncomingFiles: () => incomingFiles,
         setIncomingFiles: (files) => { incomingFiles = files; },
         getReceivedBlobs: () => receivedBlobs,
+        getFastLanes: () => fastLanes,
+        getActivePipelines: () => activePipelines,
         getMetrics: () => metrics,
         getReceiveState: () => receiveState,
         resetReceiveState: () => {
+            abortActivePipelines();
+            closeFastLanes();
             receiveState = {
                 active: false,
                 currentFileIndex: 0,
@@ -1506,6 +3263,7 @@ if (typeof window !== 'undefined') {
 
 // Initial Start
 if (typeof window !== 'undefined' && !window.__DISABLE_AUTO_INIT_PEER__) {
+    cleanupStaleOpfsFiles();
     initPeer();
 }
 

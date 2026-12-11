@@ -1776,3 +1776,306 @@ footer {
     font-weight: bold;
     flex-shrink: 0;
 }
+
+/* Heavy Archive & File Queue Enhancements */
+.drop-format-hints {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.45rem;
+    margin-top: 0.85rem;
+}
+
+.format-chip {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    padding: 0.2rem 0.6rem;
+    border-radius: 9999px;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+}
+
+.selected-files-panel {
+    width: 100%;
+    margin-top: -0.85rem;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    border-radius: 1.25rem;
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.selected-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.selected-files-count {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.turbo-ready-badge {
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 0.2rem 0.65rem;
+    border-radius: 9999px;
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: var(--accent);
+}
+
+.selected-files-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    max-height: 170px;
+    overflow-y: auto;
+    padding-right: 0.2rem;
+}
+
+.selected-file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 0.85rem;
+    padding: 0.5rem 0.75rem;
+}
+
+.selected-file-left {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+    flex: 1;
+}
+
+.selected-file-left i,
+.selected-file-left svg {
+    width: 16px;
+    height: 16px;
+    color: var(--primary);
+    flex-shrink: 0;
+}
+
+.selected-file-name-col {
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+}
+
+.selected-file-name {
+    display: block;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.selected-file-right {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+}
+
+.file-type-pill,
+.file-format-badge {
+    font-size: 0.65rem;
+    font-weight: 800;
+    padding: 0.12rem 0.45rem;
+    border-radius: 9999px;
+    letter-spacing: 0.4px;
+}
+
+.archive-pill,
+.file-format-badge {
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    color: var(--primary);
+}
+
+.heavy-pill {
+    background: rgba(236, 72, 153, 0.16);
+    border: 1px solid rgba(236, 72, 153, 0.35);
+    color: var(--secondary);
+}
+
+.selected-file-size {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.remove-queued-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 1.15rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 0.2rem;
+    border-radius: 0.4rem;
+    transition: color 0.2s ease, background 0.2s ease;
+}
+
+.remove-queued-btn:hover {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+}
+
+.zip-build-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    text-align: left;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+}
+
+.zip-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 9999px;
+    background: rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+}
+
+.zip-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--primary), var(--accent));
+    transition: width 0.12s ease;
+}
+
+.selected-panel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    justify-content: flex-end;
+}
+
+.mini-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.42rem 0.8rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    border-radius: 0.7rem;
+    border: 1px solid var(--border);
+    background: var(--card-bg-solid);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.mini-action-btn i,
+.mini-action-btn svg {
+    width: 14px;
+    height: 14px;
+}
+
+.mini-action-btn:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+}
+
+.mini-action-btn.accent-action {
+    border-color: rgba(16, 185, 129, 0.4);
+    color: var(--accent);
+}
+
+.mini-action-btn.accent-action:hover {
+    background: rgba(16, 185, 129, 0.12);
+}
+
+.mini-action-btn.primary-action {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+}
+
+.mini-action-btn.primary-action:hover {
+    background: var(--primary-dark);
+    color: #ffffff;
+}
+
+.mini-action-btn.danger-action:hover {
+    border-color: rgba(239, 68, 68, 0.5);
+    color: #ef4444;
+}
+
+.transfer-badges-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.channel-speed-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.32rem 0.75rem;
+    border-radius: 9999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: var(--accent);
+}
+
+.incoming-heavy-banner {
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    color: var(--accent);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 0.65rem 0.9rem;
+    border-radius: 0.9rem;
+    margin-bottom: 1rem;
+    line-height: 1.4;
+}
+
+.incoming-modal-actions {
+    flex-wrap: wrap;
+}
+
+.integrity-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: var(--accent);
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 0.32rem 0.85rem;
+    border-radius: 9999px;
+    margin-bottom: 0.85rem;
+}
+
+.integrity-badge i,
+.integrity-badge svg {
+    width: 14px;
+    height: 14px;
+}
+
+.saved-file-badge.verified-badge {
+    background: rgba(16, 185, 129, 0.15);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: var(--accent);
+}
