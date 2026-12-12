@@ -72,6 +72,9 @@ const sumAvgSpeed = document.getElementById('sumAvgSpeed');
 const sumTimeTaken = document.getElementById('sumTimeTaken');
 const closeSuccessBtn = document.getElementById('closeSuccessBtn');
 const downloadAgainBtn = document.getElementById('downloadAgainBtn');
+const autoRefreshNotice = document.getElementById('autoRefreshNotice');
+const autoRefreshText = document.getElementById('autoRefreshText');
+const cancelAutoRefreshBtn = document.getElementById('cancelAutoRefreshBtn');
 
 const refreshBtn = document.getElementById('refreshBtn');
 
@@ -944,9 +947,13 @@ async function cleanupStaleOpfsFiles() {
     try {
         const root = await navigator.storage.getDirectory();
         const toDelete = [];
+        const now = Date.now();
         for await (const [name] of root.entries()) {
             if (name.startsWith(OPFS_TEMP_PREFIX)) {
-                toDelete.push(name);
+                const match = name.match(/^sw-recv-(\d+)-/);
+                if (!match || (now - Number(match[1])) > 60000) {
+                    toDelete.push(name);
+                }
             }
         }
         for (const name of toDelete) {
@@ -2919,8 +2926,80 @@ function formatBytes(bytes, decimals = 2) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
+let postDownloadRefreshTimer = null;
+let postDownloadCountdownTimer = null;
+let lastSuccessWasDownload = false;
+let autoRefreshCancelledByUser = false;
+let reloadWindowFn = () => {
+    if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+        window.location.reload();
+    }
+};
+
+function clearPostDownloadRefreshTimers() {
+    if (postDownloadRefreshTimer) {
+        clearTimeout(postDownloadRefreshTimer);
+        postDownloadRefreshTimer = null;
+    }
+    if (postDownloadCountdownTimer) {
+        clearTimeout(postDownloadCountdownTimer);
+        postDownloadCountdownTimer = null;
+    }
+}
+
+function getPostDownloadRefreshDelayMs() {
+    const opfsBytes = receivedBlobs.reduce((acc, item) => acc + (item.opfsFileName ? (item.size || 0) : 0), 0);
+    if (opfsBytes > 0) {
+        return Math.min(12000, Math.max(4000, Math.ceil(opfsBytes / (128 * 1024 * 1024)) * 1000));
+    }
+    return 3000;
+}
+
+function refreshAppWindow() {
+    clearPostDownloadRefreshTimers();
+    if (autoRefreshNotice) autoRefreshNotice.classList.add('hidden');
+    closeFastLanes();
+    if (currentConn) {
+        try { currentConn.close(); } catch (e) {}
+        currentConn = null;
+    }
+    if (peer && !peer.destroyed) {
+        try { peer.destroy(); } catch (e) {}
+    }
+    reloadWindowFn();
+}
+
+function schedulePostDownloadWindowRefresh() {
+    clearPostDownloadRefreshTimers();
+    autoRefreshCancelledByUser = false;
+    const delayMs = getPostDownloadRefreshDelayMs();
+    let remainingSec = Math.max(1, Math.ceil(delayMs / 1000));
+
+    if (autoRefreshNotice && autoRefreshText) {
+        autoRefreshText.textContent = `Refreshing window in ${remainingSec}s...`;
+        autoRefreshNotice.classList.remove('hidden');
+    }
+
+    const tickCountdown = () => {
+        remainingSec--;
+        if (remainingSec <= 0 || autoRefreshCancelledByUser) return;
+        if (autoRefreshText) {
+            autoRefreshText.textContent = `Refreshing window in ${remainingSec}s...`;
+        }
+        postDownloadCountdownTimer = setTimeout(tickCountdown, 1000);
+    };
+    postDownloadCountdownTimer = setTimeout(tickCountdown, 1000);
+
+    postDownloadRefreshTimer = setTimeout(() => {
+        if (!autoRefreshCancelledByUser) {
+            refreshAppWindow();
+        }
+    }, delayMs);
+}
+
 function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, durationSec = 0, verified = false) {
     successMsgText.textContent = msg;
+    lastSuccessWasDownload = Boolean(showDownload);
 
     if (integrityVerifiedBadge) {
         if (verified) {
@@ -3009,6 +3088,22 @@ function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, du
 
     successModal.classList.remove('hidden');
     lucide.createIcons();
+
+    if (showDownload && receivedBlobs.length > 0) {
+        schedulePostDownloadWindowRefresh();
+    } else {
+        clearPostDownloadRefreshTimers();
+        if (autoRefreshNotice) autoRefreshNotice.classList.add('hidden');
+    }
+}
+
+if (cancelAutoRefreshBtn) {
+    cancelAutoRefreshBtn.addEventListener('click', () => {
+        autoRefreshCancelledByUser = true;
+        clearPostDownloadRefreshTimers();
+        if (autoRefreshNotice) autoRefreshNotice.classList.add('hidden');
+        showToast('Auto-refresh cancelled.');
+    });
 }
 
 downloadAgainBtn.addEventListener('click', () => {
@@ -3016,9 +3111,15 @@ downloadAgainBtn.addEventListener('click', () => {
         if (!item.blob) return;
         triggerBrowserDownload(item.blob, item.name);
     });
+    if (lastSuccessWasDownload && !autoRefreshCancelledByUser) {
+        schedulePostDownloadWindowRefresh();
+    }
 });
 
 closeSuccessBtn.addEventListener('click', () => {
+    const shouldReloadNow = lastSuccessWasDownload && !autoRefreshCancelledByUser;
+    clearPostDownloadRefreshTimers();
+    if (autoRefreshNotice) autoRefreshNotice.classList.add('hidden');
     successModal.classList.add('hidden');
     if (savedFilesList) {
         savedFilesList.innerHTML = '';
@@ -3030,6 +3131,10 @@ closeSuccessBtn.addEventListener('click', () => {
         }
     });
     receivedBlobs = []; // Clear blobs after closing
+    lastSuccessWasDownload = false;
+    if (shouldReloadNow) {
+        refreshAppWindow();
+    }
 });
 
 // Copy ID
@@ -3510,6 +3615,9 @@ if (typeof window !== 'undefined') {
             reason: wakeLockReason,
             active: Boolean((wakeLockSentinel && !wakeLockSentinel.released) || fallbackWakeVideo)
         }),
+        refreshAppWindow,
+        setReloadWindowHandler: (fn) => { reloadWindowFn = fn; },
+        clearPostDownloadRefreshTimers,
         cleanupStaleOpfsFiles,
         CHUNK_SIZE,
         BUFFER_HIGH_WATER,
