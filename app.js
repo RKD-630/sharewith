@@ -1,11 +1,17 @@
+function refreshIcons() {
+    if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+        lucide.createIcons();
+    }
+}
+
 // Initialize Lucide Icons
-lucide.createIcons();
+refreshIcons();
 
 // --- UI Elements ---
 const myIdEl = document.getElementById('myId');
 const connectionStatusEl = document.getElementById('connectionStatus');
-const statusDot = connectionStatusEl.querySelector('.status-dot');
-const statusText = connectionStatusEl.querySelector('.status-text');
+const statusDot = connectionStatusEl ? connectionStatusEl.querySelector('.status-dot') : null;
+const statusText = connectionStatusEl ? connectionStatusEl.querySelector('.status-text') : null;
 const qrContainer = document.getElementById('qrcode');
 
 const tabBtns = document.querySelectorAll('.tab-btn');
@@ -30,7 +36,6 @@ const zipBuildFill = document.getElementById('zipBuildFill');
 
 const transferZone = document.getElementById('transferZone');
 const transferTitle = document.getElementById('transferTitle');
-const transferModeBadge = document.getElementById('transferModeBadge');
 const transferBadgeText = document.getElementById('transferBadgeText');
 const transferChannelBadge = document.getElementById('transferChannelBadge');
 const wakeLockBadge = document.getElementById('wakeLockBadge');
@@ -45,7 +50,6 @@ const progressBarFill = document.getElementById('progressBarFill');
 const progressPercent = document.getElementById('progressPercent');
 const progressStatusLabel = document.getElementById('progressStatusLabel');
 const overallProgressContainer = document.getElementById('overallProgressContainer');
-const overallProgressLabel = document.getElementById('overallProgressLabel');
 const overallProgressPercent = document.getElementById('overallProgressPercent');
 const overallProgressBarFill = document.getElementById('overallProgressBarFill');
 const transferSpeedText = document.getElementById('transferSpeedText');
@@ -95,7 +99,6 @@ const methodLabel = document.getElementById('methodLabel');
 let peer = null;
 let currentConn = null;
 let currentFiles = []; // Array to store multiple files to send
-let currentFileIndex = 0;
 let receivedBlobs = []; // Array to store multiple received files
 let incomingFiles = []; // Array to store incoming file metadata
 let currentQrType = 'id';
@@ -195,7 +198,6 @@ let fastLanes = []; // Parallel raw binary DataConnections (serialization: 'none
 let earlyChunkQueue = new Map(); // fileIndex -> [{ offset, payload, chunkIndex }]
 let activePipelines = new Map(); // fileIndex -> ReceiveFilePipeline
 let preopenedDirectSave = null; // { fileIndex, fileHandle, writable, name }
-let opfsCleanupTimers = [];
 
 let receiverCapabilities = {
     swV2: false,
@@ -643,6 +645,12 @@ function initPeer(forceNewId = false) {
     if (myIdEl) myIdEl.textContent = customId;
     updateQR();
 
+    if (typeof Peer === 'undefined') {
+        if (statusDot) statusDot.className = 'status-dot offline';
+        if (statusText) statusText.textContent = 'P2P Library Offline';
+        return;
+    }
+
     const profile = getActiveProfile();
     
     peer = new Peer(customId, {
@@ -722,11 +730,18 @@ function refreshConnection(regenerateId = true) {
         clearTimeout(peerRetryTimer);
         peerRetryTimer = null;
     }
+    clearPostDownloadRefreshTimers();
     if (refreshBtn) refreshBtn.classList.add('spinning');
-    statusDot.className = 'status-dot offline';
-    statusText.textContent = regenerateId ? 'Refreshing ID & server...' : 'Reconnecting server...';
+    if (statusDot) statusDot.className = 'status-dot offline';
+    if (statusText) statusText.textContent = regenerateId ? 'Refreshing ID & server...' : 'Reconnecting server...';
     showToast(regenerateId ? 'Refreshing Connection & ID...' : 'Reconnecting...');
 
+    if (metrics.active) {
+        isTransferAborted = true;
+        metrics.active = false;
+        abortActivePipelines();
+        releaseScreenWakeLock();
+    }
     closeFastLanes();
 
     if (currentConn) {
@@ -964,13 +979,12 @@ async function cleanupStaleOpfsFiles() {
 
 function scheduleOpfsFileRemoval(opfsFileName, delayMs = 120000) {
     if (!opfsFileName || !canUseOpfsWritable()) return;
-    const timer = setTimeout(async () => {
+    setTimeout(async () => {
         try {
             const root = await navigator.storage.getDirectory();
             await root.removeEntry(opfsFileName);
         } catch (e) {}
     }, delayMs);
-    opfsCleanupTimers.push(timer);
 }
 
 function abortActivePipelines() {
@@ -1416,12 +1430,31 @@ function sendMetadataBatch(conn) {
     showToast(`Connected! Sending transfer request for ${currentFiles.length} file(s)...`);
 }
 
-function handleConnection(conn) {
+function handleConnection(conn, options = {}) {
+    if (!conn) return;
+    const prevConn = currentConn;
     currentConn = conn;
+    if (prevConn && prevConn !== conn) {
+        try { prevConn.close(); } catch (e) {}
+    }
+
+    const connRole = options.role || '';
     
     conn.on('open', () => {
+        if (conn !== currentConn) return;
         console.log("Connection established with:", conn.peer);
         if (radarContainer) radarContainer.classList.add('hidden');
+        if (connRole === 'send') {
+            if (transferInfo) transferInfo.classList.remove('hidden');
+            transferTitle.textContent = "Requesting Access from Peer...";
+            if (transferBadgeText) transferBadgeText.textContent = "Connecting";
+            if (progressStatusLabel) progressStatusLabel.textContent = "Waiting for approval...";
+        } else if (connRole === 'receive') {
+            if (transferInfo) transferInfo.classList.remove('hidden');
+            transferTitle.textContent = "Connected to Host";
+            if (transferBadgeText) transferBadgeText.textContent = "Ready";
+            if (progressStatusLabel) progressStatusLabel.textContent = "Waiting for sender to push files...";
+        }
         renderSelectedFilesPanel();
         
         // If we have files ready to send, initiate the metadata exchange
@@ -1431,7 +1464,7 @@ function handleConnection(conn) {
     });
 
     conn.on('data', (data) => {
-        if (!data) return;
+        if (conn !== currentConn || !data) return;
 
         if (data.type === 'metadata-batch') {
             // Sender sent batch metadata, ask for acceptance
@@ -1490,7 +1523,7 @@ function handleConnection(conn) {
                 incomingDocIcon.setAttribute('data-lucide', getFileIcon(firstFile.name));
             }
             incomingModal.classList.remove('hidden');
-            lucide.createIcons();
+            refreshIcons();
 
         } else if (data.type === 'stream-start') {
             // Streaming start for incoming file
@@ -1557,7 +1590,7 @@ function handleConnection(conn) {
 
             if (fileTypeIcon) {
                 fileTypeIcon.setAttribute('data-lucide', getFileIcon(data.name));
-                lucide.createIcons();
+                refreshIcons();
             }
 
             if (overallProgressContainer) {
@@ -1691,6 +1724,7 @@ function handleConnection(conn) {
     });
 
     conn.on('close', () => {
+        if (conn !== currentConn) return;
         if (metrics.active) {
             isTransferAborted = true;
             metrics.active = false;
@@ -1708,9 +1742,22 @@ function handleConnection(conn) {
     });
 
     conn.on('error', (err) => {
+        if (conn !== currentConn) return;
         console.error("Connection error:", err);
         wakeSendWaiters();
-        showToast("Connection error encountered.", "error");
+        if (connRole === 'send') {
+            showToast("Device Discovery / Connection Failed", "error");
+            transferZone.classList.add('hidden');
+            if (radarContainer) radarContainer.classList.add('hidden');
+            if (currentFiles.length === 0) releaseScreenWakeLock();
+        } else if (connRole === 'receive') {
+            showToast("Connection to Host Failed", "error");
+            transferZone.classList.add('hidden');
+            if (radarContainer) radarContainer.classList.add('hidden');
+            releaseScreenWakeLock();
+        } else {
+            showToast("Connection error encountered.", "error");
+        }
     });
 }
 
@@ -1814,7 +1861,7 @@ function resetDropZoneVisuals() {
         dropZoneIcon.setAttribute('data-lucide', 'file-plus');
         dropZoneIcon.className = 'drop-icon';
         dropZoneText.innerHTML = `Drag & Drop files, archives, or folders — or <span class="browse-link">Browse</span>`;
-        lucide.createIcons();
+        refreshIcons();
     }
 }
 
@@ -1935,7 +1982,7 @@ function renderSelectedFilesPanel() {
     }
 
     selectedFilesPanel.classList.remove('hidden');
-    lucide.createIcons();
+    refreshIcons();
 }
 
 function updateSelectedSummaryUI() {
@@ -2267,12 +2314,34 @@ if (clearFilesBtn) {
     });
 }
 
+function extractPeerIdInput(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    const hashIdx = trimmed.lastIndexOf('#');
+    const candidate = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : trimmed;
+    return candidate.trim().toUpperCase();
+}
+
+function resetTransferHud() {
+    if (progressBarFill) progressBarFill.style.width = '0%';
+    if (progressPercent) progressPercent.textContent = '0%';
+    if (overallProgressBarFill) overallProgressBarFill.style.width = '0%';
+    if (overallProgressPercent) overallProgressPercent.textContent = '0%';
+    if (overallProgressContainer) overallProgressContainer.classList.add('hidden');
+    if (fileFormatBadge) fileFormatBadge.classList.add('hidden');
+    if (batchCountBadge) batchCountBadge.classList.add('hidden');
+    updateChannelBadgeUI('');
+    if (transferSpeedText) transferSpeedText.textContent = '0 KB/s';
+    if (transferredBytesText) transferredBytesText.textContent = '0 B / 0 B';
+    if (transferEtaText) transferEtaText.textContent = '--';
+}
+
 if (sendReadyBtn) {
     sendReadyBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (currentFiles.length === 0) return;
         acquireScreenWakeLock('transfer');
-        const targetId = targetIdInput.value.trim().toUpperCase();
+        const targetId = extractPeerIdInput(targetIdInput ? targetIdInput.value : '');
         if (currentConn && currentConn.open) {
             sendMetadataBatch(currentConn);
         } else if (targetId) {
@@ -2328,7 +2397,7 @@ function prepareToSendBatch(files, options = {}) {
 
     if (fileTypeIcon) {
         fileTypeIcon.setAttribute('data-lucide', getFileIcon(files[0].name));
-        lucide.createIcons();
+        refreshIcons();
     }
     
     // Keep mobile screen awake while preparing/waiting for peer to download
@@ -2340,7 +2409,7 @@ function prepareToSendBatch(files, options = {}) {
         return;
     }
 
-    const targetId = targetIdInput.value.trim().toUpperCase();
+    const targetId = extractPeerIdInput(targetIdInput ? targetIdInput.value : '');
     if (targetId) {
         initiateSend(targetId);
     } else if (currentConn && currentConn.open) {
@@ -2351,76 +2420,41 @@ function prepareToSendBatch(files, options = {}) {
 }
 
 function initiateSend(targetId) {
-    if (!peer) return;
+    if (!peer) {
+        showToast("P2P connection is not ready yet.", "error");
+        return;
+    }
     isTransferAborted = false;
     closeFastLanes();
     acquireScreenWakeLock('transfer');
     
     transferZone.classList.remove('hidden');
-    radarContainer.classList.remove('hidden');
-    transferInfo.classList.add('hidden');
+    if (radarContainer) radarContainer.classList.remove('hidden');
+    if (transferInfo) transferInfo.classList.add('hidden');
     if (radarStatusText) radarStatusText.textContent = "Connecting to peer device...";
-    
-    progressBarFill.style.width = '0%';
-    progressPercent.textContent = '0%';
-    if (transferSpeedText) transferSpeedText.textContent = '0 KB/s';
-    if (transferredBytesText) transferredBytesText.textContent = '0 B';
-    if (transferEtaText) transferEtaText.textContent = '--';
+    resetTransferHud();
 
     const conn = peer.connect(targetId, { reliable: true });
-    handleConnection(conn);
-
-    conn.on('open', () => {
-        radarContainer.classList.add('hidden');
-        transferInfo.classList.remove('hidden');
-        transferTitle.textContent = "Requesting Access from Peer...";
-        if (transferBadgeText) transferBadgeText.textContent = "Connecting";
-        if (progressStatusLabel) progressStatusLabel.textContent = "Waiting for approval...";
-    });
-    
-    conn.on('error', (err) => {
-        console.error("Connection error:", err);
-        showToast("Device Discovery / Connection Failed", "error");
-        transferZone.classList.add('hidden');
-        radarContainer.classList.add('hidden');
-    });
+    handleConnection(conn, { role: 'send' });
 }
 
 function initiateReceive(targetId) {
-    if (!peer) return;
+    if (!peer) {
+        showToast("P2P connection is not ready yet.", "error");
+        return;
+    }
     isTransferAborted = false;
     closeFastLanes();
     acquireScreenWakeLock('transfer');
 
     transferZone.classList.remove('hidden');
-    radarContainer.classList.remove('hidden');
-    transferInfo.classList.add('hidden');
+    if (radarContainer) radarContainer.classList.remove('hidden');
+    if (transferInfo) transferInfo.classList.add('hidden');
     if (radarStatusText) radarStatusText.textContent = "Connecting to sender host...";
-
-    progressBarFill.style.width = '0%';
-    progressPercent.textContent = '0%';
-    if (transferSpeedText) transferSpeedText.textContent = '0 KB/s';
-    if (transferredBytesText) transferredBytesText.textContent = '0 B';
-    if (transferEtaText) transferEtaText.textContent = '--';
+    resetTransferHud();
 
     const conn = peer.connect(targetId, { reliable: true });
-    handleConnection(conn);
-
-    conn.on('open', () => {
-        radarContainer.classList.add('hidden');
-        transferInfo.classList.remove('hidden');
-        transferTitle.textContent = "Connected to Host";
-        if (transferBadgeText) transferBadgeText.textContent = "Ready";
-        if (progressStatusLabel) progressStatusLabel.textContent = "Waiting for sender to push files...";
-    });
-
-    conn.on('error', (err) => {
-        console.error("Connection error:", err);
-        showToast("Connection to Host Failed", "error");
-        transferZone.classList.add('hidden');
-        radarContainer.classList.add('hidden');
-        releaseScreenWakeLock();
-    });
+    handleConnection(conn, { role: 'receive' });
 }
 
 function waitForCapacitySignal(dcs = [], lowWater = BUFFER_LOW_WATER) {
@@ -2631,7 +2665,7 @@ async function sendFileDataBatch() {
 
         if (fileTypeIcon) {
             fileTypeIcon.setAttribute('data-lucide', getFileIcon(file.name));
-            lucide.createIcons();
+            refreshIcons();
         }
 
         const noun = isArchiveFile(file.name) ? 'Archive' : 'File';
@@ -2851,51 +2885,52 @@ declineBtn.addEventListener('click', () => {
 
 // --- UI Helpers ---
 function updateQR() {
-    if (!myPeerId) return;
+    if (!myPeerId || !qrContainer) return;
     
     qrContainer.innerHTML = '';
     let text = myPeerId;
     let label = "Scan this QR code from another device";
     const urlDisplay = document.getElementById('urlDisplay');
+    const siteLocationCode = document.getElementById('siteLocationCode');
 
     if (currentQrType === 'url') {
         const baseUrl = window.location.origin + window.location.pathname;
         text = baseUrl + '#' + myPeerId;
         label = "Scan this to open site on another device";
-        urlDisplay.classList.remove('hidden');
-    } else {
+        if (siteLocationCode) siteLocationCode.textContent = text;
+        if (urlDisplay) urlDisplay.classList.remove('hidden');
+    } else if (urlDisplay) {
         urlDisplay.classList.add('hidden');
     }
 
-    new QRCode(qrContainer, {
-        text: text,
-        width: 160,
-        height: 160,
-        colorDark : "#0f172a",
-        colorLight : "#ffffff",
-        correctLevel : QRCode.CorrectLevel.H
-    });
+    if (typeof QRCode !== 'undefined') {
+        new QRCode(qrContainer, {
+            text: text,
+            width: 160,
+            height: 160,
+            colorDark : "#0f172a",
+            colorLight : "#ffffff",
+            correctLevel : QRCode.CorrectLevel.H
+        });
+    }
 
-    document.getElementById('qrLabel').textContent = label;
-}
-
-// Generate QR helper (legacy wrapper)
-function generateQR(id) {
-    myPeerId = id;
-    updateQR();
+    const qrLabel = document.getElementById('qrLabel');
+    if (qrLabel) qrLabel.textContent = label;
 }
 
 // Check for auto-connect in URL hash
 window.addEventListener('load', () => {
     const hash = window.location.hash;
     if (hash && hash.length > 1) {
-        const id = hash.substring(1);
-        if (id && id.length === 6) { // Basic length check for our 6-char IDs
+        const id = hash.substring(1).trim().toUpperCase();
+        if (isValidConnectionId(id)) {
             targetIdInput.value = id;
             tabBtns.forEach(b => b.classList.remove('active'));
             tabContents.forEach(c => c.classList.remove('active'));
-            document.querySelector('[data-tab="receive"]').classList.add('active');
-            document.getElementById('receiveTab').classList.add('active');
+            const recvTabBtn = document.querySelector('[data-tab="receive"]');
+            const recvTabPanel = document.getElementById('receiveTab');
+            if (recvTabBtn) recvTabBtn.classList.add('active');
+            if (recvTabPanel) recvTabPanel.classList.add('active');
             
             showToast("Auto-filled sender ID from link!");
         }
@@ -3087,7 +3122,7 @@ function showSuccess(msg, showDownload = false, totalBytes = 0, avgSpeed = 0, du
     }
 
     successModal.classList.remove('hidden');
-    lucide.createIcons();
+    refreshIcons();
 
     if (showDownload && receivedBlobs.length > 0) {
         schedulePostDownloadWindowRefresh();
@@ -3137,10 +3172,30 @@ closeSuccessBtn.addEventListener('click', () => {
     }
 });
 
-// Copy ID
+// Copy ID (supports HTTPS Clipboard API and non-HTTPS LAN fallback)
+function copyTextSafely(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text).then(() => true).catch(() => false);
+    }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+        document.body.removeChild(ta);
+        return Promise.resolve(ok);
+    } catch (e) {
+        return Promise.resolve(false);
+    }
+}
+
 document.getElementById('copyIdBtn').addEventListener('click', () => {
-    navigator.clipboard.writeText(myIdEl.textContent);
-    showToast("Connection ID copied!");
+    const idVal = myIdEl ? myIdEl.textContent : '';
+    copyTextSafely(idVal).then((ok) => {
+        showToast(ok ? "Connection ID copied!" : "Copy failed — select ID manually.", ok ? "info" : "error");
+    });
 });
 
 // Manual Connect Button
@@ -3150,10 +3205,13 @@ if (targetIdInput) {
     });
 }
 connectBtn.addEventListener('click', () => {
-    const targetId = targetIdInput.value.trim().toUpperCase();
+    const targetId = extractPeerIdInput(targetIdInput ? targetIdInput.value : '');
     if (!targetId) {
-        showToast("Enter the ID of the receiver.", "error");
+        showToast("Enter the ID of the peer.", "error");
         return;
+    }
+    if (targetIdInput && targetIdInput.value !== targetId) {
+        targetIdInput.value = targetId;
     }
     if (myPeerId && targetId === myPeerId.toUpperCase()) {
         showToast("Cannot connect to your own device ID.", "error");
@@ -3357,18 +3415,20 @@ logoBtn.addEventListener('click', () => {
     const baseUrl = window.location.origin + window.location.pathname;
     const text = baseUrl + (myPeerId ? '#' + myPeerId : '');
     
-    if (!logoQrInstance) {
-        logoQrInstance = new QRCode(logoQrCodeContainer, {
-            text: text,
-            width: 180,
-            height: 180,
-            colorDark : "#0f172a",
-            colorLight : "#ffffff",
-            correctLevel : QRCode.CorrectLevel.H
-        });
-    } else {
-        logoQrInstance.clear();
-        logoQrInstance.makeCode(text);
+    if (typeof QRCode !== 'undefined') {
+        if (!logoQrInstance) {
+            logoQrInstance = new QRCode(logoQrCodeContainer, {
+                text: text,
+                width: 180,
+                height: 180,
+                colorDark : "#0f172a",
+                colorLight : "#ffffff",
+                correctLevel : QRCode.CorrectLevel.H
+            });
+        } else {
+            logoQrInstance.clear();
+            logoQrInstance.makeCode(text);
+        }
     }
 });
 
@@ -3386,7 +3446,7 @@ function openHelpGuide() {
     if (!helpGuideModal) return;
     helpGuideModal.classList.remove('hidden');
     syncActiveGuideMethod();
-    lucide.createIcons();
+    refreshIcons();
 }
 
 function closeHelpGuide() {
@@ -3453,15 +3513,12 @@ document.querySelectorAll('.help-option-card').forEach(card => {
     });
 });
 
-// Global keyboard shortcuts (ESC to dismiss modals, Ctrl+R to open Test Suite)
+// Global keyboard shortcut (ESC to dismiss modals)
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         if (helpGuideModal && !helpGuideModal.classList.contains('hidden')) closeHelpGuide();
         if (logoQrModal && !logoQrModal.classList.contains('hidden')) logoQrModal.classList.add('hidden');
         if (scanModal && !scanModal.classList.contains('hidden')) stopScanner();
-    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R')) {
-        e.preventDefault();
-        window.location.href = 'tests.html';
     }
 });
 
@@ -3486,7 +3543,7 @@ function updateThemeUI(theme) {
     const label = isDark ? 'Switch to light mode' : 'Switch to dark mode';
     themeToggleBtn.setAttribute('title', label);
     themeToggleBtn.setAttribute('aria-label', label);
-    lucide.createIcons();
+    refreshIcons();
 }
 
 function setTheme(theme, showNotification = false) {
@@ -3537,7 +3594,7 @@ function isFirstTimeUser() {
 function showWelcomeNotification() {
     if (!welcomeNotification) return;
     welcomeNotification.classList.remove('hidden');
-    lucide.createIcons();
+    refreshIcons();
 }
 
 function dismissWelcomeNotification() {
@@ -3651,6 +3708,7 @@ if (typeof window !== 'undefined') {
                 currentChunks: [],
                 receivedBytesForFile: 0
             };
+            incomingFiles = [];
             receivedBlobs = [];
         }
     };

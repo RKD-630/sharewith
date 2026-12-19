@@ -1070,13 +1070,9 @@ footer {
     justify-content: center;
     gap: 2rem;
     font-size: 1.5rem;
+    margin-top: 0.5rem;
 }
 
-.method-icons i { color: var(--text-muted); opacity: 0.6; transition: 0.3s; cursor: help; }
-.method-icons i:hover { color: var(--primary); opacity: 1; }
-
-/* Method Icons Styling */
-.method-icons { margin-top: 0.5rem; }
 .method-icon {
     padding: 0.75rem;
     border-radius: 50%;
@@ -1086,6 +1082,12 @@ footer {
     transition: 0.3s;
     color: var(--text-muted);
 }
+
+.method-icon:hover {
+    color: var(--primary);
+    border-color: rgba(99, 102, 241, 0.45);
+}
+
 .method-icon.active {
     color: var(--primary);
     background: rgba(99, 102, 241, 0.15);
@@ -1307,9 +1309,6 @@ footer {
     to { opacity: 1; transform: translateY(0); }
 }
 
-.spin { animation: spin 2s linear infinite; }
-@keyframes spin { 100% { transform: rotate(360deg); } }
-
 /* Responsive */
 @media (max-width: 768px) {
     .hero h1 { font-size: 2.5rem; }
@@ -1319,38 +1318,35 @@ footer {
     .steps-row { grid-template-columns: 1fr; }
 }
 
-/* Refresh Connection Button before "i" Button */
+/* Refresh Connection Button in id-row */
 .refresh-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    background: rgba(99, 102, 241, 0.15);
-    border: 1px solid rgba(99, 102, 241, 0.35);
-    color: var(--primary);
+    padding: 0.75rem;
+    border-radius: 0.75rem;
+    background: var(--pill-bg);
+    border: 1px solid var(--border);
+    color: var(--text);
     cursor: pointer;
-    margin-left: 0.35rem;
-    padding: 0;
-    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+    transition: all 0.25s ease;
     outline: none;
     flex-shrink: 0;
 }
 
 .refresh-btn svg,
 .refresh-btn i {
-    width: 12px;
-    height: 12px;
+    width: 20px;
+    height: 20px;
     transition: transform 0.3s ease;
 }
 
 .refresh-btn:hover {
-    background: var(--primary);
-    color: #ffffff;
     border-color: var(--primary);
-    transform: scale(1.15);
-    box-shadow: 0 0 12px rgba(99, 102, 241, 0.6);
+    color: var(--primary);
+    background: var(--pill-bg);
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.2);
 }
 
 .refresh-btn:active {
@@ -1365,41 +1361,6 @@ footer {
 @keyframes rotate-spin {
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
-}
-
-/* Refresh button when positioned inside id-row next to copyIdBtn */
-.id-row .refresh-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: auto;
-    height: auto;
-    padding: 0.75rem;
-    border-radius: 0.75rem;
-    margin-left: 0;
-    background: var(--pill-bg);
-    border: 1px solid var(--border);
-    color: var(--text);
-    cursor: pointer;
-    transition: all 0.25s ease;
-}
-
-.id-row .refresh-btn svg,
-.id-row .refresh-btn i {
-    width: 20px;
-    height: 20px;
-}
-
-.id-row .refresh-btn:hover {
-    border-color: var(--primary);
-    color: var(--primary);
-    background: var(--pill-bg);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.2);
-}
-
-.id-row .refresh-btn:active {
-    transform: scale(0.95);
 }
 
 /* Help "i" Info Button in Connection Status */
