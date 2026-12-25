@@ -124,7 +124,6 @@ nav {
 
 .logo-icon {
     color: var(--secondary);
-    animation: pulse 2s infinite;
 }
 
 .connection-status {

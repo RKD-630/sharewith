@@ -110,7 +110,6 @@ let canvas = canvasElement.getContext("2d", { willReadFrequently: true });
 // Chunk Streaming, Multi-Lane & Zero-OOM Disk Storage Constants
 const CHUNK_SIZE = 240 * 1024; // 240 KB optimal WebRTC payload (fits safely inside 256 KB SCTP max-message-size)
 const FALLBACK_SAFE_CHUNK_SIZE = 60 * 1024; // 60 KB safe ceiling when peer only negotiates 64 KB SCTP messages
-const BUFFER_HIGH_WATER = 4 * 1024 * 1024; // 4 MB backpressure ceiling per channel
 const BUFFER_LOW_WATER = 1 * 1024 * 1024;  // 1 MB resume drain threshold per channel
 const DISK_STREAM_THRESHOLD = 32 * 1024 * 1024; // 32 MB threshold to auto-stream to OPFS disk
 const HEAVY_FILE_THRESHOLD = 50 * 1024 * 1024;  // 50 MB threshold for heavy-file/archive UX & Direct Save option
@@ -208,7 +207,6 @@ let receiverCapabilities = {
 let senderFlowState = {
     ackedBytesByFile: new Map(),
     verifiedFiles: new Map(),
-    batchComplete: false,
     waiters: new Set()
 };
 
@@ -583,7 +581,11 @@ function getStableConnectionId(forceNew = false) {
         return fresh;
     }
 
-    if (isValidConnectionId(myPeerId)) {
+    const hashTargetId = typeof window !== 'undefined' && window.location
+        ? extractPeerIdInput(window.location.hash)
+        : '';
+
+    if (isValidConnectionId(myPeerId) && myPeerId !== hashTargetId) {
         saveTabConnectionId(myPeerId);
         return myPeerId;
     }
@@ -591,14 +593,14 @@ function getStableConnectionId(forceNew = false) {
     try {
         if (typeof sessionStorage !== 'undefined') {
             const tabId = sessionStorage.getItem(CONNECTION_ID_KEY);
-            if (isValidConnectionId(tabId)) return tabId;
+            if (isValidConnectionId(tabId) && tabId !== hashTargetId) return tabId;
         }
     } catch (e) {}
 
     try {
         if (typeof localStorage !== 'undefined') {
             const storedId = localStorage.getItem(CONNECTION_ID_KEY);
-            if (isValidConnectionId(storedId)) {
+            if (isValidConnectionId(storedId) && storedId !== hashTargetId) {
                 saveTabConnectionId(storedId);
                 return storedId;
             }
@@ -606,7 +608,12 @@ function getStableConnectionId(forceNew = false) {
     } catch (e) {}
 
     const created = generateConnectionId();
-    savePersistentConnectionId(created);
+    if (hashTargetId) {
+        // Opened a share link targeting another peer on the same browser: keep tab ID separate
+        saveTabConnectionId(created);
+    } else {
+        savePersistentConnectionId(created);
+    }
     return created;
 }
 
@@ -693,19 +700,23 @@ function initPeer(forceNewId = false) {
             if (peer && !peer.destroyed) {
                 try { peer.destroy(); } catch (e) {}
             }
-            if (unavailableIdRetries <= 3) {
+            if (unavailableIdRetries <= 1) {
                 statusDot.className = 'status-dot offline';
                 statusText.textContent = 'Reclaiming ID...';
-                schedulePeerRetry(1500, false);
+                schedulePeerRetry(800, false);
                 return;
             }
-            // Active collision (e.g. another browser tab holds this ID): keep primary ID in localStorage,
+            // Active collision (e.g. another browser tab/device holds this ID): keep primary ID in localStorage,
             // assign a separate tab-scoped ID in sessionStorage only.
             unavailableIdRetries = 0;
             const tabFallbackId = generateConnectionId();
             myPeerId = tabFallbackId;
             saveTabConnectionId(tabFallbackId);
-            showToast('Connection ID active in another tab — using a separate ID for this tab.');
+            if (myIdEl) myIdEl.textContent = tabFallbackId;
+            if (statusDot) statusDot.className = 'status-dot offline';
+            if (statusText) statusText.textContent = 'Assigning new ID...';
+            updateQR();
+            showToast('Connection ID already in use — assigned a new ID for this tab.');
             schedulePeerRetry(300, false);
             return;
         }
@@ -743,6 +754,7 @@ function refreshConnection(regenerateId = true) {
         releaseScreenWakeLock();
     }
     closeFastLanes();
+    incomingSessionId = '';
 
     if (currentConn) {
         try { currentConn.close(); } catch (e) {}
@@ -783,7 +795,7 @@ function getOptimalChunkSize(conn, isRawLane = false, profileCap = CHUNK_SIZE) {
         const capped = Math.min(rawLimit - overhead, profileCap);
         return Math.max(16 * 1024, capped);
     }
-    return isRawLane ? Math.min(64 * 1024, profileCap) : Math.min(FALLBACK_SAFE_CHUNK_SIZE, profileCap);
+    return Math.min(FALLBACK_SAFE_CHUNK_SIZE, profileCap);
 }
 
 function wakeSendWaiters() {
@@ -827,8 +839,6 @@ function openFastLanes(targetPeerId, sessionId, laneCount) {
                 metadata: { role: 'fast-lane', sessionId, laneIndex: idx }
             });
             const laneObj = {
-                laneIndex: idx,
-                sessionId,
                 conn: laneConn,
                 dc: null,
                 open: false,
@@ -883,8 +893,6 @@ function registerIncomingFastLane(conn) {
     }
 
     const laneObj = {
-        laneIndex: (conn.metadata && conn.metadata.laneIndex) || 0,
-        sessionId: laneSession || '',
         conn,
         dc: null,
         open: false,
@@ -912,26 +920,22 @@ function registerIncomingFastLane(conn) {
         conn.on('open', setupChannel);
     }
 
+    const dispatchFrame = (ab) => {
+        const frame = decodeBinaryChunkFrame(ab);
+        if (frame) {
+            handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload);
+        }
+    };
+
     conn.on('data', (raw) => {
         if (isTransferAborted || !raw) return;
         if (raw instanceof ArrayBuffer) {
-            const frame = decodeBinaryChunkFrame(raw);
-            if (frame) {
-                handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
-            }
+            dispatchFrame(raw);
         } else if (ArrayBuffer.isView(raw)) {
-            const copy = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-            const frame = decodeBinaryChunkFrame(copy);
-            if (frame) {
-                handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
-            }
+            dispatchFrame(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
         } else if (typeof Blob !== 'undefined' && raw instanceof Blob) {
             raw.arrayBuffer().then(ab => {
-                if (isTransferAborted) return;
-                const frame = decodeBinaryChunkFrame(ab);
-                if (frame) {
-                    handleIncomingChunkPayload(frame.fileIndex, frame.offset, frame.payload, frame.chunkIndex);
-                }
+                if (!isTransferAborted) dispatchFrame(ab);
             }).catch(() => {});
         }
     });
@@ -1035,7 +1039,6 @@ function createReceivePipeline(data) {
         aborted: false,
         opfsFileName: null,
         opfsHandle: null,
-        directFileHandle: useDirect ? preopenedDirectSave.fileHandle : null,
         directSavedName: useDirect ? preopenedDirectSave.name : null,
         writable: useDirect ? preopenedDirectSave.writable : null,
         storageReadyPromise: Promise.resolve(),
@@ -1117,7 +1120,7 @@ function flushPipelineStaging(pipeline, forceAll = false) {
     }
 }
 
-function handleIncomingChunkPayload(fileIndex, offset, rawData, chunkIndex) {
+function handleIncomingChunkPayload(fileIndex, offset, rawData) {
     if (isTransferAborted) return;
 
     let payload = rawData;
@@ -1133,7 +1136,7 @@ function handleIncomingChunkPayload(fileIndex, offset, rawData, chunkIndex) {
     if (!pipeline) {
         // Buffer early fast-lane chunks arriving ahead of stream-start
         if (!earlyChunkQueue.has(fileIndex)) earlyChunkQueue.set(fileIndex, []);
-        earlyChunkQueue.get(fileIndex).push({ offset, payload, chunkIndex });
+        earlyChunkQueue.get(fileIndex).push({ offset, payload });
         return;
     }
     if (pipeline.aborted || pipeline.finalized) return;
@@ -1406,17 +1409,24 @@ function sendMetadataBatch(conn) {
     transferSessionId = generateSessionId();
     const totalSize = currentFiles.reduce((acc, f) => acc + (f.size || 0), 0);
 
-    conn.send({
-        type: 'metadata-batch',
-        protocol: 'sw-v2',
-        sessionId: transferSessionId,
-        files: currentFiles.map(f => ({
-            name: f.name,
-            size: f.size,
-            type: resolveFileMimeType(f),
-            isArchive: isArchiveFile(f.name)
-        }))
-    });
+    try {
+        conn.send({
+            type: 'metadata-batch',
+            protocol: 'sw-v2',
+            sessionId: transferSessionId,
+            files: currentFiles.map(f => ({
+                name: f.name,
+                size: f.size,
+                type: resolveFileMimeType(f),
+                isArchive: isArchiveFile(f.name)
+            }))
+        });
+    } catch (err) {
+        console.error('Failed to send metadata batch:', err);
+        showToast("Connection lost while sending transfer request. Please reconnect.", "error");
+        if (transferZone) transferZone.classList.add('hidden');
+        return;
+    }
 
     // Proactively open parallel raw binary lanes while receiver reviews the transfer modal
     const profile = getActiveProfile();
@@ -1432,6 +1442,10 @@ function sendMetadataBatch(conn) {
 
 function handleConnection(conn, options = {}) {
     if (!conn) return;
+    if (metrics.active && currentConn && currentConn.open && currentConn !== conn) {
+        try { conn.close(); } catch (e) {}
+        return;
+    }
     const prevConn = currentConn;
     currentConn = conn;
     if (prevConn && prevConn !== conn) {
@@ -1439,10 +1453,56 @@ function handleConnection(conn, options = {}) {
     }
 
     const connRole = options.role || '';
-    
-    conn.on('open', () => {
+    let connectTimer = null;
+    const clearConnectTimer = () => {
+        if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+        }
+    };
+
+    const failPendingConnect = (msg) => {
+        clearConnectTimer();
+        if (conn !== currentConn || conn.open || isTransferAborted) return;
+        try { conn.close(); } catch (e) {}
+        currentConn = null;
+        closeFastLanes();
+        if (transferZone) transferZone.classList.add('hidden');
+        if (radarContainer) radarContainer.classList.add('hidden');
+        if (currentFiles.length === 0) releaseScreenWakeLock();
+        showToast(msg, "error");
+    };
+
+    if (connRole === 'send' || connRole === 'receive') {
+        connectTimer = setTimeout(() => {
+            failPendingConnect("Connection timed out. Ensure both devices are online or try Global Link mode.");
+        }, 15000);
+    }
+
+    if (typeof conn.on === 'function') {
+        conn.on('iceStateChanged', (state) => {
+            if (conn !== currentConn || isTransferAborted) return;
+            if (state === 'failed') {
+                if (!conn.open) {
+                    failPendingConnect("P2P connection blocked by network/firewall. Try Global Link mode.");
+                } else if (metrics.active) {
+                    isTransferAborted = true;
+                    metrics.active = false;
+                    wakeSendWaiters();
+                    closeFastLanes();
+                    abortActivePipelines();
+                    releaseScreenWakeLock();
+                    transferZone.classList.add('hidden');
+                    updateChannelBadgeUI('');
+                    showToast("P2P link failed during transfer.", "error");
+                }
+            }
+        });
+    }
+
+    const handleOpen = () => {
+        clearConnectTimer();
         if (conn !== currentConn) return;
-        console.log("Connection established with:", conn.peer);
         if (radarContainer) radarContainer.classList.add('hidden');
         if (connRole === 'send') {
             if (transferInfo) transferInfo.classList.remove('hidden');
@@ -1461,7 +1521,13 @@ function handleConnection(conn, options = {}) {
         if (currentFiles.length > 0) {
             sendMetadataBatch(conn);
         }
-    });
+    };
+
+    if (conn.open) {
+        handleOpen();
+    } else {
+        conn.on('open', handleOpen);
+    }
 
     conn.on('data', (data) => {
         if (conn !== currentConn || !data) return;
@@ -1616,7 +1682,7 @@ function handleConnection(conn, options = {}) {
                 const queued = earlyChunkQueue.get(fileIdx);
                 earlyChunkQueue.delete(fileIdx);
                 queued.forEach(item => {
-                    handleIncomingChunkPayload(fileIdx, item.offset, item.payload, item.chunkIndex);
+                    handleIncomingChunkPayload(fileIdx, item.offset, item.payload);
                 });
             }
 
@@ -1624,7 +1690,7 @@ function handleConnection(conn, options = {}) {
             // Incoming chunk over control channel (fallback or small files)
             if (isTransferAborted) return;
             const fileIdx = typeof data.index === 'number' ? data.index : receiveState.currentFileIndex;
-            handleIncomingChunkPayload(fileIdx, data.offset, data.data, data.chunkIndex);
+            handleIncomingChunkPayload(fileIdx, data.offset, data.data);
 
         } else if (data.type === 'stream-end') {
             // Document/Archive stream complete -> verify size & CRC32 and save
@@ -1651,7 +1717,6 @@ function handleConnection(conn, options = {}) {
             }
 
         } else if (data.type === 'batch-complete') {
-            senderFlowState.batchComplete = true;
             wakeSendWaiters();
 
         } else if (data.type === 'file-part') {
@@ -1712,6 +1777,7 @@ function handleConnection(conn, options = {}) {
         } else if (data.type === 'cancel') {
             isTransferAborted = true;
             metrics.active = false;
+            incomingSessionId = '';
             wakeSendWaiters();
             closeFastLanes();
             abortActivePipelines();
@@ -1724,7 +1790,9 @@ function handleConnection(conn, options = {}) {
     });
 
     conn.on('close', () => {
+        clearConnectTimer();
         if (conn !== currentConn) return;
+        incomingSessionId = '';
         if (metrics.active) {
             isTransferAborted = true;
             metrics.active = false;
@@ -1738,10 +1806,10 @@ function handleConnection(conn, options = {}) {
         } else {
             showToast("Connection closed.", "info");
         }
-        console.log("Connection closed");
     });
 
     conn.on('error', (err) => {
+        clearConnectTimer();
         if (conn !== currentConn) return;
         console.error("Connection error:", err);
         wakeSendWaiters();
@@ -1817,18 +1885,29 @@ function tick() {
         });
 
         if (code) {
-            console.log("Found QR code", code.data);
+            const scannedId = extractPeerIdInput(code.data);
+            if (!scannedId) {
+                showToast("Invalid QR code — no Connection ID found.", "error");
+                requestAnimationFrame(tick);
+                return;
+            }
+            if (myPeerId && scannedId === myPeerId.toUpperCase()) {
+                stopScanner();
+                showToast("Cannot connect to your own device ID.", "error");
+                return;
+            }
             showToast("ID Found! Connecting...");
-            targetIdInput.value = code.data;
+            if (targetIdInput) targetIdInput.value = scannedId;
             stopScanner();
             
             // Smarter redirection/action based on state
             if (currentFiles.length > 0) {
-                initiateSend(code.data);
+                initiateSend(scannedId);
             } else {
                 // If no file, assume we are receiving
-                initiateReceive(code.data);
+                initiateReceive(scannedId);
             }
+            return;
         }
     }
     requestAnimationFrame(tick);
@@ -2319,7 +2398,7 @@ function extractPeerIdInput(raw) {
     const trimmed = raw.trim();
     const hashIdx = trimmed.lastIndexOf('#');
     const candidate = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : trimmed;
-    return candidate.trim().toUpperCase();
+    return candidate.split(/[?/\s]/)[0].trim().toUpperCase();
 }
 
 function resetTransferHud() {
@@ -2389,72 +2468,101 @@ if (bundleZipBtn) {
 
 function prepareToSendBatch(files, options = {}) {
     currentFiles = files;
-    const totalSize = files.reduce((acc, f) => acc + (f.size || 0), 0);
-    
-    fileNameText.textContent = files.length > 1 ? `${files.length} Files Selected` : files[0].name;
-    fileNameText.title = files.length > 1 ? `${files.length} Files Selected` : files[0].name;
-    fileSizeText.textContent = formatBytes(totalSize);
 
     if (fileTypeIcon) {
         fileTypeIcon.setAttribute('data-lucide', getFileIcon(files[0].name));
-        refreshIcons();
     }
-    
+
     // Keep mobile screen awake while preparing/waiting for peer to download
     acquireScreenWakeLock('queued');
     updateSelectedSummaryUI();
 
     if (options.skipAutoSend) {
+        const totalSize = files.reduce((acc, f) => acc + (f.size || 0), 0);
         showToast(`${files.length} file(s) ready (${formatBytes(totalSize)}).`);
         return;
     }
 
     const targetId = extractPeerIdInput(targetIdInput ? targetIdInput.value : '');
-    if (targetId) {
-        initiateSend(targetId);
-    } else if (currentConn && currentConn.open) {
+    if (currentConn && currentConn.open && (!targetId || (currentConn.peer && currentConn.peer.toUpperCase() === targetId))) {
         sendMetadataBatch(currentConn);
+    } else if (targetId) {
+        initiateSend(targetId);
     } else {
         showToast("Files ready. Share your ID or scan the QR code to connect.");
     }
 }
 
-function initiateSend(targetId) {
-    if (!peer) {
+function initiatePeerConnection(targetId, role, statusMessage) {
+    const cleanTargetId = extractPeerIdInput(targetId);
+    if (!cleanTargetId) {
+        showToast("Enter a valid Connection ID.", "error");
+        return;
+    }
+    if (myPeerId && cleanTargetId === myPeerId.toUpperCase()) {
+        showToast("Cannot connect to your own device ID.", "error");
+        return;
+    }
+    if (!peer || peer.destroyed) {
         showToast("P2P connection is not ready yet.", "error");
         return;
     }
     isTransferAborted = false;
     closeFastLanes();
     acquireScreenWakeLock('transfer');
-    
+
     transferZone.classList.remove('hidden');
     if (radarContainer) radarContainer.classList.remove('hidden');
     if (transferInfo) transferInfo.classList.add('hidden');
-    if (radarStatusText) radarStatusText.textContent = "Connecting to peer device...";
+    if (radarStatusText) radarStatusText.textContent = peer.open ? statusMessage : "Connecting to signaling server...";
     resetTransferHud();
 
-    const conn = peer.connect(targetId, { reliable: true });
-    handleConnection(conn, { role: 'send' });
+    const startConnect = () => {
+        if (isTransferAborted || !peer || peer.destroyed) return;
+        if (radarStatusText) radarStatusText.textContent = statusMessage;
+        const conn = peer.connect(cleanTargetId, { reliable: true });
+        handleConnection(conn, { role });
+    };
+
+    if (peer.open) {
+        startConnect();
+        return;
+    }
+
+    if (peer.disconnected) {
+        try { peer.reconnect(); } catch (e) {}
+    }
+
+    let settled = false;
+    const onPeerOpen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waitTimer);
+        if (typeof peer.off === 'function') peer.off('open', onPeerOpen);
+        startConnect();
+    };
+
+    const waitTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (typeof peer.off === 'function') peer.off('open', onPeerOpen);
+        if (!isTransferAborted) {
+            showToast("Signaling server connection timed out. Please retry.", "error");
+            transferZone.classList.add('hidden');
+            if (radarContainer) radarContainer.classList.add('hidden');
+            if (currentFiles.length === 0) releaseScreenWakeLock();
+        }
+    }, 10000);
+
+    peer.on('open', onPeerOpen);
+}
+
+function initiateSend(targetId) {
+    initiatePeerConnection(targetId, 'send', "Connecting to peer device...");
 }
 
 function initiateReceive(targetId) {
-    if (!peer) {
-        showToast("P2P connection is not ready yet.", "error");
-        return;
-    }
-    isTransferAborted = false;
-    closeFastLanes();
-    acquireScreenWakeLock('transfer');
-
-    transferZone.classList.remove('hidden');
-    if (radarContainer) radarContainer.classList.remove('hidden');
-    if (transferInfo) transferInfo.classList.add('hidden');
-    if (radarStatusText) radarStatusText.textContent = "Connecting to sender host...";
-    resetTransferHud();
-
-    const conn = peer.connect(targetId, { reliable: true });
-    handleConnection(conn, { role: 'receive' });
+    initiatePeerConnection(targetId, 'receive', "Connecting to sender host...");
 }
 
 function waitForCapacitySignal(dcs = [], lowWater = BUFFER_LOW_WATER) {
@@ -2602,7 +2710,6 @@ async function sendFileDataBatch() {
     acquireScreenWakeLock('transfer');
     senderFlowState.ackedBytesByFile.clear();
     senderFlowState.verifiedFiles.clear();
-    senderFlowState.batchComplete = false;
 
     transferZone.classList.remove('hidden');
     radarContainer.classList.add('hidden');
@@ -2719,22 +2826,39 @@ async function sendFileDataBatch() {
 
                 const chunkLen = Math.min(lane.maxChunk, blockBytes.byteLength - blockPos);
                 const payloadView = blockBytes.subarray(blockPos, blockPos + chunkLen);
-                crc = crc32Update(crc, payloadView);
 
-                if (lane.kind === 'raw') {
-                    const frameBuf = encodeBinaryChunkFrame(i, chunkIndex, offset, payloadView);
-                    lane.conn.send(frameBuf);
-                } else {
-                    const exactSlice = blockBuffer.slice(blockPos, blockPos + chunkLen);
-                    lane.conn.send({
-                        type: 'stream-chunk',
-                        index: i,
-                        chunkIndex: chunkIndex,
-                        offset: offset,
-                        data: exactSlice
-                    });
+                try {
+                    if (lane.kind === 'raw') {
+                        const frameBuf = encodeBinaryChunkFrame(i, chunkIndex, offset, payloadView);
+                        lane.conn.send(frameBuf);
+                    } else {
+                        const exactSlice = blockBuffer.slice(blockPos, blockPos + chunkLen);
+                        lane.conn.send({
+                            type: 'stream-chunk',
+                            index: i,
+                            chunkIndex: chunkIndex,
+                            offset: offset,
+                            data: exactSlice
+                        });
+                    }
+                } catch (sendErr) {
+                    if (lane.kind === 'raw') {
+                        // Drop failing raw lane and retry this chunk on remaining lanes / control channel
+                        const failedLane = fastLanes.find(l => l.conn === lane.conn);
+                        if (failedLane) {
+                            failedLane.open = false;
+                            failedLane.closed = true;
+                            try { failedLane.conn.close(); } catch (e) {}
+                        }
+                        continue;
+                    }
+                    console.error('Control channel send failed:', sendErr);
+                    isTransferAborted = true;
+                    showToast("Transfer failed — P2P channel closed.", "error");
+                    break;
                 }
 
+                crc = crc32Update(crc, payloadView);
                 blockPos += chunkLen;
                 offset += chunkLen;
                 sentForFile += chunkLen;
@@ -2749,14 +2873,26 @@ async function sendFileDataBatch() {
         if (isTransferAborted) break;
 
         const finalChecksum = crc32Finish(crc);
-        currentConn.send({
-            type: 'stream-end',
-            index: i,
-            name: file.name,
-            size: file.size,
-            checksum: finalChecksum,
-            checksumMode: 'crc32'
-        });
+        if (currentConn && currentConn.open) {
+            try {
+                currentConn.send({
+                    type: 'stream-end',
+                    index: i,
+                    name: file.name,
+                    size: file.size,
+                    checksum: finalChecksum,
+                    checksumMode: 'crc32'
+                });
+            } catch (endErr) {
+                isTransferAborted = true;
+                showToast("Transfer interrupted before completion.", "error");
+                break;
+            }
+        } else {
+            isTransferAborted = true;
+            showToast("Connection lost before file finished sending.", "error");
+            break;
+        }
 
         await waitForFileVerified(i);
     }
@@ -2791,6 +2927,7 @@ async function sendFileDataBatch() {
         closeFastLanes();
         releaseScreenWakeLock();
         updateChannelBadgeUI('');
+        if (transferZone) transferZone.classList.add('hidden');
     }
 }
 
@@ -2822,13 +2959,25 @@ function startReceivingAcceptedBatch() {
     activePipelines.clear();
     earlyChunkQueue.clear();
     if (currentConn && currentConn.open) {
-        currentConn.send({
-            type: 'accept',
-            protocol: 'sw-v2',
-            sessionId: incomingSessionId,
-            supportsRawLanes: true,
-            supportsWindowAck: true
-        });
+        try {
+            currentConn.send({
+                type: 'accept',
+                protocol: 'sw-v2',
+                sessionId: incomingSessionId,
+                supportsRawLanes: true,
+                supportsWindowAck: true
+            });
+        } catch (err) {
+            metrics.active = false;
+            transferZone.classList.add('hidden');
+            releaseScreenWakeLock();
+            showToast("Connection to sender was lost. Please reconnect.", "error");
+        }
+    } else {
+        metrics.active = false;
+        transferZone.classList.add('hidden');
+        releaseScreenWakeLock();
+        showToast("Connection to sender was lost. Please reconnect.", "error");
     }
 }
 
@@ -2858,7 +3007,6 @@ if (acceptDirectBtn) {
             const writable = await fileHandle.createWritable();
             preopenedDirectSave = {
                 fileIndex: 0,
-                fileHandle,
                 writable,
                 name: fileHandle.name || firstFile.name
             };
@@ -2877,6 +3025,7 @@ if (acceptDirectBtn) {
 declineBtn.addEventListener('click', () => {
     incomingModal.classList.add('hidden');
     preopenedDirectSave = null;
+    incomingSessionId = '';
     releaseScreenWakeLock();
     if (currentConn && currentConn.open) {
         currentConn.send({ type: 'decline' });
@@ -2920,20 +3069,17 @@ function updateQR() {
 
 // Check for auto-connect in URL hash
 window.addEventListener('load', () => {
-    const hash = window.location.hash;
-    if (hash && hash.length > 1) {
-        const id = hash.substring(1).trim().toUpperCase();
-        if (isValidConnectionId(id)) {
-            targetIdInput.value = id;
-            tabBtns.forEach(b => b.classList.remove('active'));
-            tabContents.forEach(c => c.classList.remove('active'));
-            const recvTabBtn = document.querySelector('[data-tab="receive"]');
-            const recvTabPanel = document.getElementById('receiveTab');
-            if (recvTabBtn) recvTabBtn.classList.add('active');
-            if (recvTabPanel) recvTabPanel.classList.add('active');
-            
-            showToast("Auto-filled sender ID from link!");
-        }
+    const id = extractPeerIdInput(window.location.hash);
+    if (isValidConnectionId(id)) {
+        targetIdInput.value = id;
+        tabBtns.forEach(b => b.classList.remove('active'));
+        tabContents.forEach(c => c.classList.remove('active'));
+        const recvTabBtn = document.querySelector('[data-tab="receive"]');
+        const recvTabPanel = document.getElementById('receiveTab');
+        if (recvTabBtn) recvTabBtn.classList.add('active');
+        if (recvTabPanel) recvTabPanel.classList.add('active');
+
+        showToast("Auto-filled sender ID from link!");
     }
 });
 
@@ -3217,6 +3363,14 @@ connectBtn.addEventListener('click', () => {
         showToast("Cannot connect to your own device ID.", "error");
         return;
     }
+    if (currentConn && currentConn.open && currentConn.peer && currentConn.peer.toUpperCase() === targetId) {
+        if (currentFiles.length > 0) {
+            sendMetadataBatch(currentConn);
+        } else {
+            showToast("Already connected to this peer! Waiting for files...");
+        }
+        return;
+    }
     if (currentFiles.length > 0) {
         initiateSend(targetId);
     } else {
@@ -3228,6 +3382,7 @@ connectBtn.addEventListener('click', () => {
 cancelTransferBtn.addEventListener('click', () => {
     isTransferAborted = true;
     metrics.active = false;
+    incomingSessionId = '';
     wakeSendWaiters();
     closeFastLanes();
     abortActivePipelines();
@@ -3241,7 +3396,6 @@ cancelTransferBtn.addEventListener('click', () => {
     transferZone.classList.add('hidden');
     if (radarContainer) radarContainer.classList.add('hidden');
     updateChannelBadgeUI('');
-    scanning = false;
     showToast("Transfer Aborted", "error");
 });
 
@@ -3677,7 +3831,6 @@ if (typeof window !== 'undefined') {
         clearPostDownloadRefreshTimers,
         cleanupStaleOpfsFiles,
         CHUNK_SIZE,
-        BUFFER_HIGH_WATER,
         BUFFER_LOW_WATER,
         DISK_STREAM_THRESHOLD,
         FIRST_TIME_WELCOME_KEY,
@@ -3702,6 +3855,7 @@ if (typeof window !== 'undefined') {
         resetReceiveState: () => {
             abortActivePipelines();
             closeFastLanes();
+            incomingSessionId = '';
             receiveState = {
                 active: false,
                 currentFileIndex: 0,
