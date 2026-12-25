@@ -1142,19 +1142,20 @@ footer {
     0% { top: 0; } 100% { top: 100%; }
 }
 
-.toast-container { position: fixed; bottom: 2rem; left: 50%; transform: translateX(-50%); z-index: 9999; display: flex; flex-direction: column; gap: 0.75rem; }
+.toast-container { position: fixed; top: 1.5rem; left: 50%; transform: translateX(-50%); z-index: 9999; display: flex; flex-direction: column; align-items: center; gap: 0.75rem; pointer-events: none; }
 .toast {
     background: var(--card-bg-solid);
     border: 1px solid var(--border);
     backdrop-filter: blur(12px);
     color: var(--text);
-    padding: 1rem 2rem;
+    padding: 0.9rem 1.75rem;
     border-radius: 1rem;
     box-shadow: var(--glass-shadow);
-    animation: slideUp 0.3s ease;
+    animation: slideDown 0.3s ease;
+    pointer-events: auto;
 }
 
-@keyframes slideUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+@keyframes slideDown { from { transform: translateY(-100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
 /* First-Time Welcome Notification */
 .welcome-notification {

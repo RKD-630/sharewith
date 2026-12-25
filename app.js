@@ -1284,7 +1284,7 @@ function maybeFinalizePipeline(pipeline) {
         const verified = sizeOk && crcOk;
 
         if (!verified) {
-            showToast(`Integrity warning on "${uniqueName}" — file may be incomplete.`, 'error');
+            showToast(`Integrity warning on "${uniqueName}" — file may be incomplete.`, 'error', true);
         }
 
         receivedBlobs.push({
@@ -1297,9 +1297,13 @@ function maybeFinalizePipeline(pipeline) {
         });
 
         triggerBrowserDownload(blob, uniqueName);
-        if (wasRenamed) {
-            showToast(`Saved as "${uniqueName}" (filename already exists)`);
-        }
+        showToast(
+            wasRenamed
+                ? `Downloaded "${uniqueName}" (filename already exists)`
+                : `Downloaded "${uniqueName}" (${formatBytes(blob.size)})`,
+            'info',
+            true
+        );
 
         if (currentConn && currentConn.open) {
             try {
@@ -1344,9 +1348,6 @@ function maybeFinalizePipeline(pipeline) {
                 savedBlob = diskFile;
                 finalSize = diskFile.size;
                 triggerBrowserDownload(diskFile, savedName);
-                if (wasRenamed) {
-                    showToast(`Saved as "${savedName}" (filename already exists)`);
-                }
             } else {
                 const allParts = [...pipeline.consolidatedBlobs, ...pipeline.stagingChunks];
                 savedBlob = new Blob(allParts, { type: pipeline.mimeType || 'application/octet-stream' });
@@ -1366,7 +1367,15 @@ function maybeFinalizePipeline(pipeline) {
             const verified = sizeOk && crcOk;
 
             if (!verified) {
-                showToast(`Archive integrity mismatch on "${savedName}"!`, 'error');
+                showToast(`Archive integrity mismatch on "${savedName}"!`, 'error', true);
+            } else {
+                showToast(
+                    wasRenamed
+                        ? `Downloaded "${savedName}" (filename already exists)`
+                        : `Downloaded "${savedName}" (${formatBytes(finalSize)})`,
+                    'info',
+                    true
+                );
             }
 
             receivedBlobs.push({
@@ -1725,10 +1734,13 @@ function handleConnection(conn, options = {}) {
             const wasRenamed = uniqueName !== data.name;
             const blob = new Blob([data.buffer]);
             triggerBrowserDownload(blob, uniqueName);
-
-            if (wasRenamed) {
-                showToast(`Saved as "${uniqueName}" (filename already exists)`);
-            }
+            showToast(
+                wasRenamed
+                    ? `Downloaded "${uniqueName}" (filename already exists)`
+                    : `Downloaded "${uniqueName}" (${formatBytes(blob.size)})`,
+                'info',
+                true
+            );
 
             receivedBlobs.push({ 
                 name: uniqueName, 
@@ -1829,8 +1841,9 @@ function handleConnection(conn, options = {}) {
     });
 }
 
-// --- Toast System ---
-function showToast(msg, type = "info") {
+// --- Toast System (only download file notifications are shown at the top) ---
+function showToast(msg, type = "info", isDownloadNotify = false) {
+    if (!isDownloadNotify || !toastContainer) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     toast.textContent = msg;
@@ -3291,6 +3304,7 @@ downloadAgainBtn.addEventListener('click', () => {
     receivedBlobs.forEach(item => {
         if (!item.blob) return;
         triggerBrowserDownload(item.blob, item.name);
+        showToast(`Downloaded "${item.name}" (${formatBytes(item.size || item.blob.size)})`, 'info', true);
     });
     if (lastSuccessWasDownload && !autoRefreshCancelledByUser) {
         schedulePostDownloadWindowRefresh();
@@ -3760,11 +3774,8 @@ function dismissWelcomeNotification() {
 }
 
 function checkFirstTimeWelcome() {
-    if (isFirstTimeUser()) {
-        setTimeout(() => {
-            showWelcomeNotification();
-        }, 500);
-    }
+    // Welcome notification disabled — only download file notifications are displayed
+    dismissWelcomeNotification();
 }
 
 if (closeWelcomeBtn) closeWelcomeBtn.addEventListener('click', dismissWelcomeNotification);
